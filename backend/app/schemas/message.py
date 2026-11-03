@@ -41,6 +41,7 @@ class MessageReplyOut(BaseModel):
     content: Optional[str] = None
     type: MessageType = MessageType.text
     file_name: Optional[str] = None
+    is_deleted: bool = False
 
     model_config = {"from_attributes": True}
 

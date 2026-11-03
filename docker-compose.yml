@@ -21,6 +21,11 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
       SERVER_HOST: ${SERVER_HOST:-http://localhost:8000}
       UPLOAD_DIR: /app/uploads
+      # Код примонтирован с хоста (см. volumes) — по умолчанию автоперезагрузка.
+      # Для продакшена: UVICORN_RELOAD=false и UVICORN_WORKERS=4
+      UVICORN_RELOAD: ${UVICORN_RELOAD:-true}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
       SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}

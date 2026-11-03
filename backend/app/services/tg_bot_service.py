@@ -1,10 +1,13 @@
-import re
 import asyncio
+import logging
+import re
+
 import httpx
-from typing import Optional
 
 from app.core.config import settings
 from app.core.redis import get_redis
+
+logger = logging.getLogger(__name__)
 
 
 def _get_api_url(method: str) -> str:
@@ -46,13 +49,12 @@ async def send_telegram_otp(phone: str, code: str) -> bool:
             )
             data = resp.json()
             if data.get("ok"):
-                print(f"[AUTH TG] ✅ Код успешно отправлен в Telegram на chat_id={chat_id} (тел: {phone})", flush=True)
+                logger.info("Код отправлен в Telegram")
                 return True
-            else:
-                print(f"[AUTH TG ERROR] Ошибка sendMessage: {data}", flush=True)
-                return False
-    except Exception as e:
-        print(f"[AUTH TG ERROR] Ошибка отправки в Telegram: {e}", flush=True)
+            logger.error("Telegram sendMessage вернул ошибку: %s", data.get("description"))
+            return False
+    except Exception:
+        logger.exception("Ошибка отправки в Telegram")
         return False
 
 
@@ -61,7 +63,7 @@ async def run_tg_bot_poller():
     if not settings.TELEGRAM_BOT_TOKEN:
         return
 
-    print(f"[TG BOT] 🤖 Запуск фонового поллинга Telegram-бота...", flush=True)
+    logger.info("Запуск поллинга Telegram-бота")
     offset = 0
 
     while True:
@@ -91,6 +93,23 @@ async def run_tg_bot_poller():
 
                     # 1. Пользователь поделился контактом (нажал кнопку)
                     if "contact" in message:
+                        # В Telegram можно переслать ЧУЖОЙ контакт. Принимаем номер,
+                        # только если это контакт самого отправителя — иначе
+                        # атакующий привязал бы чужой номер к своему чату и
+                        # получал бы коды подтверждения жертвы.
+                        contact_owner = message["contact"].get("user_id")
+                        sender_id = (message.get("from") or {}).get("id")
+                        if not contact_owner or contact_owner != sender_id:
+                            await client.post(
+                                _get_api_url("sendMessage"),
+                                json={
+                                    "chat_id": chat_id,
+                                    "text": "Можно подтвердить только собственный номер — "
+                                            "воспользуйтесь кнопкой «Подтвердить номер телефона».",
+                                },
+                            )
+                            continue
+
                         raw_phone = message["contact"]["phone_number"]
                         clean_digits = re.sub(r"[^\d]", "", raw_phone)
                         e164_phone = "+" + clean_digits if not raw_phone.startswith("+") else raw_phone
@@ -101,10 +120,9 @@ async def run_tg_bot_poller():
                         await redis.set(f"tg_phone:{e164_phone}", str(chat_id))
                         await redis.set(f"tg_chat:{chat_id}", e164_phone)
 
-                        # Проверяем, есть ли уже активный запрос кода для этого номера
+                        # Если для номера уже запрошен код — отправляем его сюда
+                        # (номер только что подтверждён владельцем аккаунта Telegram)
                         active_code = await redis.get(f"otp:{e164_phone}")
-                        if not active_code:
-                            active_code = await redis.get(f"otp:{clean_digits}")
 
                         reply_text = (
                             f"✅ Номер <b>{e164_phone}</b> успешно подтверждён!\n\n"
@@ -161,8 +179,9 @@ async def run_tg_bot_poller():
                         )
 
         except asyncio.CancelledError:
-            print("[TG BOT] Остановка поллинга Telegram-бота...")
+            logger.info("Остановка поллинга Telegram-бота")
             break
-        except Exception as e:
+        except Exception:
             # Не роняем воркер при сетевых сбоях
+            logger.exception("Ошибка поллинга Telegram-бота")
             await asyncio.sleep(5)

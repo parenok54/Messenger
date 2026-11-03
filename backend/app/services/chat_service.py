@@ -1,14 +1,16 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, and_, or_, desc
+from sqlalchemy import select, func, and_, or_, desc, delete as sa_delete
 from sqlalchemy.orm import selectinload
 from fastapi import HTTPException
 
 from app.models.chat import Chat, ChatMember, ChatRole, ChatType, MemberRole
 from app.models.message import Message
 from app.models.user import User
-from app.schemas.chat import ChatCreate, ChatRoleCreate, ChatRoleUpdate, MemberRoleUpdate
+from app.schemas.chat import ChatCreate, ChatRoleCreate, ChatRoleUpdate, ChatUpdate, MemberRoleUpdate
+from app.core.storage import delete_file
+from app.services.events import broadcast_to_chat, publish_to_users
 
 
 def has_permission(member: ChatMember, perm_name: str) -> bool:
@@ -150,6 +152,19 @@ async def create_chat(data: ChatCreate, current_user: User, db: AsyncSession) ->
         db.add(ChatMember(chat_id=chat.id, user_id=member_id, role=MemberRole.member))
 
     await db.commit()
+
+    # Сообщаем приглашённым, чтобы новый чат сразу появился у них в списке
+    # (клиент по member_added перезагружает список чатов).
+    for member_id in member_ids:
+        await publish_to_users(
+            [member_id],
+            {
+                "type": "member_added",
+                "chat_id": str(chat.id),
+                "user_id": str(member_id),
+                "added_by": str(current_user.id),
+            },
+        )
     # Перезагрузить с явным selectinload чтобы не было MissingGreenlet при сериализации
     return await _load_chat_with_members(chat.id, db)
 
@@ -217,7 +232,12 @@ async def get_user_chats(user_id: uuid.UUID, db: AsyncSession) -> list[Chat]:
         chat.last_message = last_messages.get(chat.id)
         chat.unread_count = unread_counts.get(chat.id, 0)
 
-    return chats
+    # Как в мессенджерах: сверху чаты с самой свежей активностью
+    return sorted(
+        chats,
+        key=lambda c: c.last_message.created_at if c.last_message else c.created_at,
+        reverse=True,
+    )
 
 
 async def get_chat(chat_id: uuid.UUID, user_id: uuid.UUID, db: AsyncSession) -> Chat:
@@ -279,6 +299,103 @@ async def pin_message(
     return await get_chat(chat_id, current_user.id, db)
 
 
+async def _purge_chat(chat_id: uuid.UUID, db: AsyncSession) -> None:
+    """Удалить чат со всеми сообщениями и файлами вложений."""
+    files = await db.execute(
+        select(Message.file_url).where(Message.chat_id == chat_id, Message.file_url.is_not(None))
+    )
+    file_urls = [u for u in files.scalars().all() if u]
+    avatar_url = await db.scalar(select(Chat.avatar_url).where(Chat.id == chat_id))
+    if avatar_url:
+        file_urls.append(avatar_url)
+    # Один SQL DELETE: участники, роли, сообщения и реакции удаляются каскадом
+    # на уровне БД (ON DELETE CASCADE). ORM-удаление через db.delete(chat)
+    # лениво грузило бы коллекции — в async-сессии это ошибка.
+    await db.execute(sa_delete(Chat).where(Chat.id == chat_id))
+    await db.commit()
+    db.expunge_all()
+
+    for url in file_urls:
+        try:
+            await delete_file(url)
+        except OSError:
+            pass
+
+
+async def delete_chat(chat_id: uuid.UUID, current_user: User, db: AsyncSession) -> None:
+    """Удалить группу / канал целиком (только владелец)."""
+    chat = await get_chat(chat_id, current_user.id, db)
+    if chat.type == ChatType.private:
+        raise HTTPException(400, "Личный чат нельзя удалить для обоих участников")
+    current_member = next((m for m in chat.members if m.user_id == current_user.id), None)
+    if not current_member or current_member.role != MemberRole.owner:
+        raise HTTPException(403, "Удалить чат может только владелец")
+
+    member_ids = [m.user_id for m in chat.members]
+    await _purge_chat(chat_id, db)
+    await publish_to_users(member_ids, {"type": "chat_deleted", "chat_id": str(chat_id), "deleted_by": str(current_user.id)})
+
+
+async def ensure_can_change_info(chat_id: uuid.UUID, current_user: User, db: AsyncSession) -> Chat:
+    """Проверить право can_change_info в группе/канале и вернуть чат."""
+    chat = await get_chat(chat_id, current_user.id, db)
+    if chat.type == ChatType.private:
+        raise HTTPException(400, "У личного чата нет названия, описания и аватара")
+    current_member = next((m for m in chat.members if m.user_id == current_user.id), None)
+    if not current_member or not has_permission(current_member, "can_change_info"):
+        raise HTTPException(403, "У вас нет прав на изменение информации о чате")
+    return chat
+
+
+async def update_chat_info(
+    chat_id: uuid.UUID, data: ChatUpdate, current_user: User, db: AsyncSession
+) -> Chat:
+    """Изменить название / описание группы или канала (право can_change_info)."""
+    chat = await ensure_can_change_info(chat_id, current_user, db)
+
+    fields = data.model_dump(exclude_unset=True)
+    if "title" in fields:
+        title = (fields["title"] or "").strip()
+        if not title:
+            raise HTTPException(400, "Название не может быть пустым")
+        chat.title = title
+    if "description" in fields:
+        chat.description = (fields["description"] or "").strip() or None
+
+    await db.commit()
+    await _broadcast_chat_updated(chat_id, db)
+    return await get_chat(chat_id, current_user.id, db)
+
+
+async def set_chat_avatar(
+    chat_id: uuid.UUID, avatar_url: str | None, current_user: User, db: AsyncSession
+) -> tuple[Chat, str | None]:
+    """Установить / убрать аватар чата. Возвращает (чат, старый URL для удаления)."""
+    chat = await ensure_can_change_info(chat_id, current_user, db)
+    old_url = chat.avatar_url
+    chat.avatar_url = avatar_url
+    await db.commit()
+    await _broadcast_chat_updated(chat_id, db)
+    return await get_chat(chat_id, current_user.id, db), old_url
+
+
+async def _broadcast_chat_updated(chat_id: uuid.UUID, db: AsyncSession) -> None:
+    chat = await db.get(Chat, chat_id)
+    if not chat:
+        return
+    await broadcast_to_chat(
+        str(chat_id),
+        {
+            "type": "chat_updated",
+            "chat_id": str(chat_id),
+            "title": chat.title,
+            "description": chat.description,
+            "avatar_url": chat.avatar_url,
+        },
+        db,
+    )
+
+
 async def add_member(chat_id: uuid.UUID, user_id: uuid.UUID, current_user: User, db: AsyncSession):
     chat = await get_chat(chat_id, current_user.id, db)
     if chat.type == ChatType.private:
@@ -306,7 +423,6 @@ async def add_member(chat_id: uuid.UUID, user_id: uuid.UUID, current_user: User,
     await db.commit()
 
     # Оповещаем участников чата через WS
-    from app.ws.gateway import broadcast_to_chat
 
     await broadcast_to_chat(
         str(chat_id),
@@ -357,7 +473,11 @@ async def remove_member(
     await db.delete(target_member)
     await db.commit()
 
-    from app.ws.gateway import broadcast_to_chat
+    # Последний участник ушёл — чат больше никому не доступен, удаляем его
+    remaining = await db.scalar(select(func.count()).select_from(ChatMember).where(ChatMember.chat_id == chat_id))
+    if not remaining:
+        await _purge_chat(chat_id, db)
+        return
 
     await broadcast_to_chat(
         str(chat_id),
@@ -368,6 +488,9 @@ async def remove_member(
             "removed_by": str(current_user.id),
         },
         db,
+        # Удалённый уже не участник — уведомляем его отдельно, иначе его клиент
+        # продолжит показывать чат и пытаться в него писать.
+        extra_user_ids=[user_id],
     )
 
 
@@ -443,8 +566,6 @@ async def update_member_role(
 
     await db.commit()
 
-    from app.ws.gateway import broadcast_to_chat
-
     await broadcast_to_chat(
         str(chat_id),
         {
@@ -493,7 +614,6 @@ async def create_chat_role(chat_id: uuid.UUID, data: ChatRoleCreate, current_use
     await db.commit()
     await db.refresh(new_role)
 
-    from app.ws.gateway import broadcast_to_chat
     await broadcast_to_chat(
         str(chat_id),
         {"type": "chat_roles_updated", "chat_id": str(chat_id)},
@@ -531,7 +651,6 @@ async def update_chat_role(
     await db.commit()
     await db.refresh(role)
 
-    from app.ws.gateway import broadcast_to_chat
     await broadcast_to_chat(
         str(chat_id),
         {"type": "chat_roles_updated", "chat_id": str(chat_id)},
@@ -557,7 +676,6 @@ async def delete_chat_role(
     await db.delete(role)
     await db.commit()
 
-    from app.ws.gateway import broadcast_to_chat
     await broadcast_to_chat(
         str(chat_id),
         {"type": "chat_roles_updated", "chat_id": str(chat_id)},
@@ -591,8 +709,6 @@ async def mark_chat_read(
     if message_id:
         member.last_read_message_id = message_id
     await db.commit()
-
-    from app.ws.gateway import broadcast_to_chat
 
     await broadcast_to_chat(
         str(chat_id),

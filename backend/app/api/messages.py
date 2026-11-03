@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.storage import read_upload_limited, sanitize_filename, upload_file
 from app.models.user import User
+from app.models.chat import ChatMember
 from app.models.message import Message, MessageType
 from app.schemas.message import (
     MessageCreate,
@@ -31,8 +32,6 @@ async def _ensure_message_in_chat(
     Проверяет, что сообщение принадлежит указанному чату и что пользователь
     имеет к этому чату доступ. Защищает от подмены chat_id/message_id в URL.
     """
-    from app.models.chat import ChatMember
-
     result = await db.execute(
         select(Message).where(Message.id == message_id)
     )

@@ -1,32 +1,45 @@
 """
 WebSocket Gateway
 
+Подключение:  ws://host/ws?ticket=<билет из POST /api/v1/auth/ws-ticket>
+              (устаревший вариант: ?token=<access JWT>)
+Коды закрытия: 4001 — не авторизован / сессия отозвана, 4004 — пользователь не найден.
+
 Протокол:
   Клиент → Сервер:
     { "type": "send_message",   "chat_id": "...", "content": "...", "reply_to_id": null }
     { "type": "typing_start",   "chat_id": "..." }
     { "type": "typing_stop",    "chat_id": "..." }
     { "type": "read",           "chat_id": "...", "message_id": "..." }
+    { "type": "reaction",       "chat_id": "...", "message_id": "...", "emoji": "👍" }
+    { "type": "pin_message",    "chat_id": "...", "message_id": "..." | null }
     { "type": "call_offer",     "target_user_id": "...", "chat_id": "...", "offer": {...}, "is_video": bool }
     { "type": "call_answer",    "target_user_id": "...", "answer": {...} }
     { "type": "ice_candidate",  "target_user_id": "...", "candidate": {...} }
-    { "type": "call_end",       "target_user_id": "..." }
+    { "type": "call_end",       "target_user_id": "...", "reason": "..." }
+    { "type": "media_state",    "target_user_id": "...", "is_video_enabled": bool, "is_audio_enabled": bool, "is_screen_sharing": bool }
     { "type": "ping" }
 
   Сервер → Клиент:
-    { "type": "new_message",    "message": { ...MessageOut } }
-    { "type": "message_edited", "message": { ...MessageOut } }
-    { "type": "message_deleted","message_id": "...", "chat_id": "..." }
-    { "type": "typing",         "chat_id": "...", "user_id": "...", "action": "start"|"stop" }
-    { "type": "read_receipt",   "chat_id": "...", "message_id": "...", "user_id": "...", "read_at": "..." }
-    { "type": "member_added",   "chat_id": "...", "user_id": "...", "added_by": "..." }
-    { "type": "user_online",    "user_id": "...", "is_online": true|false }
-    { "type": "call_offer",     "from_user_id": "...", "from_user_name": "...", "offer": {...}, "is_video": bool, "chat_id": "..." }
-    { "type": "call_answer",    "from_user_id": "...", "answer": {...} }
-    { "type": "ice_candidate",  "from_user_id": "...", "candidate": {...} }
-    { "type": "call_end",       "from_user_id": "..." }
+    { "type": "new_message",         "message": { ...MessageOut } }
+    { "type": "message_edited",      "message": { ...MessageOut } }
+    { "type": "message_deleted",     "message_id": "...", "chat_id": "..." }
+    { "type": "message_reaction",    "chat_id": "...", "message_id": "...", "reactions": [...] }
+    { "type": "chat_pinned_message", "chat_id": "...", "pinned_message_id": "..." | null, "pinned_message": {...} | null }
+    { "type": "typing",              "chat_id": "...", "user_id": "...", "action": "start"|"stop" }
+    { "type": "read_receipt",        "chat_id": "...", "message_id": "...", "user_id": "...", "read_at": "..." }
+    { "type": "member_added",        "chat_id": "...", "user_id": "...", "added_by": "..." }   (в т.ч. при создании чата)
+    { "type": "member_removed",      "chat_id": "...", "user_id": "...", "removed_by": "..." } (получает и удалённый)
+    { "type": "member_role_changed", "chat_id": "...", "user_id": "...", "new_role": "..." }
+    { "type": "chat_roles_updated",  "chat_id": "..." }
+    { "type": "chat_updated",        "chat_id": "...", "title": "...", "description": "...", "avatar_url": "..." }
+    { "type": "chat_deleted",        "chat_id": "...", "deleted_by": "..." }
+    { "type": "user_online",         "user_id": "...", "is_online": bool, "last_seen": "..." | null }
+    { "type": "call_offer" | "call_answer" | "ice_candidate" | "call_end" | "media_state", "from_user_id": "...", "chat_id": "...", ... }
     { "type": "pong" }
-    { "type": "error",          "detail": "..." }
+    { "type": "error",               "detail": "..." }
+
+Ограничения: кадр до 64 КБ, до 200 кадров за 10 секунд на соединение.
 """
 
 import asyncio
@@ -50,6 +63,8 @@ from app.models.chat import Chat, ChatMember, ChatType, MemberRole
 from app.models.message import Message, MessageType
 from app.schemas.message import MAX_EMOJI_LENGTH, MessageCreate, MessageOut
 from app.services import chat_service, message_service
+from app.services.auth_service import redeem_ws_ticket
+from app.services.events import broadcast_to_chat, publish_to_user, user_channel  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +88,7 @@ def _parse_uuid(value) -> uuid.UUID | None:
 async def redis_listener(user_id: str, ws: WebSocket):
     """Подписаться на Redis-канал пользователя и форвардить сообщения в WS."""
     redis = await get_redis()
-    channel = f"user:{user_id}"
+    channel = user_channel(user_id)
     pubsub = redis.pubsub()
     await pubsub.subscribe(channel)
     try:
@@ -101,30 +116,8 @@ async def redis_listener(user_id: str, ws: WebSocket):
             pass
 
 
-async def publish_to_user(user_id: str, payload: dict):
-    """Опубликовать событие в Redis-канал пользователя (работает между процессами)."""
-    try:
-        redis = await get_redis()
-        await redis.publish(f"user:{user_id}", json.dumps(payload))
-    except Exception:
-        # Без Redis события не доставляются, но соединение не должно падать
-        logger.exception("publish_to_user failed")
-
-
-# ---------- Broadcast helpers ----------
-
-async def broadcast_to_chat(chat_id: str, payload: dict, db: AsyncSession):
-    """Отправить событие всем участникам чата."""
-    chat_uuid = _parse_uuid(chat_id)
-    if not chat_uuid:
-        return
-
-    result = await db.execute(
-        select(ChatMember.user_id).where(ChatMember.chat_id == chat_uuid)
-    )
-    member_ids = [str(r) for r in result.scalars().all()]
-    for uid in member_ids:
-        await publish_to_user(uid, payload)
+# publish_to_user / broadcast_to_chat живут в app.services.events;
+# реэкспорт оставлен для обратной совместимости импортов.
 
 
 async def _get_membership(
@@ -367,8 +360,6 @@ TOKEN_RECHECK_SECONDS = 60
 async def _authenticate(token: str | None, ticket: str | None) -> dict | None:
     """Проверить билет (предпочтительно) или access-токен. Вернуть {"sub", "ver"}."""
     if ticket:
-        from app.services.auth_service import redeem_ws_ticket
-
         payload = await redeem_ws_ticket(ticket)
     elif token:
         payload = verify_token(token, "access")

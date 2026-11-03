@@ -28,6 +28,7 @@ from app.core.security import (
 )
 from app.core.sessions import bump_token_version, get_token_version
 from app.models.user import User
+from app.services.tg_bot_service import send_telegram_otp
 from app.schemas.auth import (
     LoginPasswordRequest,
     RegisterPasswordRequest,
@@ -132,7 +133,6 @@ async def _send_sms(phone: str, code: str) -> bool:
     """Отправить проверочный код: Telegram-бот -> SMS.RU -> Twilio. True, если доставлено."""
     # 1. Приоритет: Бесплатная доставка через официального Telegram-бота
     if settings.TELEGRAM_BOT_TOKEN:
-        from app.services.tg_bot_service import send_telegram_otp
         if await send_telegram_otp(phone, code):
             return True
 

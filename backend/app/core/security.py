@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from jose import JWTError, jwt
@@ -50,14 +51,16 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     expire = _utcnow() + (
         expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     )
-    to_encode.update({"exp": expire, "iat": _utcnow(), "type": "access"})
+    # jti делает каждый токен уникальным: без него два токена, выданные
+    # в одну секунду, совпадали побайтно и ротация refresh не срабатывала
+    to_encode.update({"exp": expire, "iat": _utcnow(), "jti": secrets.token_urlsafe(12), "type": "access"})
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
 
 
 def create_refresh_token(data: dict) -> str:
     to_encode = data.copy()
     expire = _utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire, "iat": _utcnow(), "type": "refresh"})
+    to_encode.update({"exp": expire, "iat": _utcnow(), "jti": secrets.token_urlsafe(12), "type": "refresh"})
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
 
 

@@ -1,33 +1,68 @@
+import logging
+import mimetypes
 import os
-import asyncio
+import uuid
+
 from fastapi import FastAPI, WebSocket, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 
 from app.core.config import settings
-from app.core.database import create_tables, AsyncSessionLocal
+from app.core.database import AsyncSessionLocal, engine, run_migrations
 from app.models.user import User
-from sqlalchemy import update
-from app.core.redis import init_redis, close_redis
+from fastapi.responses import JSONResponse
+from sqlalchemy import text, update
+from app.core.redis import init_redis, close_redis, get_redis
 from app.api import auth, users, chats, messages
 from app.ws.gateway import websocket_endpoint
+
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# Подробные логи — только для кода приложения, не для библиотек
+logging.getLogger("app").setLevel(logging.DEBUG if settings.DEBUG else logging.INFO)
+logger = logging.getLogger("app")
+
+
+async def _reset_stale_presence() -> None:
+    """
+    Сбросить «зависшие» онлайн-статусы после рестарта.
+    Сбрасываем только тех, у кого в Redis нет живых соединений: при нескольких
+    воркерах старт одного из них не должен выкидывать в офлайн пользователей,
+    подключённых к остальным.
+    """
+    redis = await get_redis()
+    online_ids: list[uuid.UUID] = []
+    async for key in redis.scan_iter(match="user_connections:*", count=500):
+        try:
+            if int(await redis.get(key) or 0) > 0:
+                online_ids.append(uuid.UUID(key.split(":", 1)[1]))
+        except (ValueError, TypeError):
+            continue
+
+    async with AsyncSessionLocal() as db:
+        stmt = update(User).where(User.is_online.is_(True))
+        if online_ids:
+            stmt = stmt.where(User.id.not_in(online_ids))
+        await db.execute(stmt.values(is_online=False))
+        await db.commit()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Запуск
     await init_redis()
-    await create_tables()
-    # Сбросить зависшие онлайн-статусы после возможного рестарта сервера
-    async with AsyncSessionLocal() as db:
-        await db.execute(update(User).values(is_online=False))
-        await db.commit()
+    await run_migrations()
+    await _reset_stale_presence()
+    logger.info("Messenger API запущен (DEBUG=%s)", settings.DEBUG)
 
-    # Telegram бот временно отключен по запросу
+    # Telegram-бот (поллинг) отключён: при нескольких воркерах getUpdates
+    # конфликтует. Доставка кодов через бота (send_telegram_otp) работает,
+    # если задан TELEGRAM_BOT_TOKEN и номер был привязан к боту ранее.
     yield
     # Завершение
     await close_redis()
+    await engine.dispose()
 
 
 app = FastAPI(
@@ -82,7 +117,6 @@ app.include_router(messages.router, prefix="/api/v1")
 # Static files (uploads)
 # Файлы раздаются без авторизации, но имена генерируются на сервере (UUID),
 # поэтому угадать ссылку невозможно.
-import mimetypes
 
 mimetypes.init()
 mimetypes.add_type("audio/webm", ".webm")
@@ -114,4 +148,26 @@ async def ws_endpoint(
 
 @app.get("/health")
 async def health():
+    """Liveness: процесс жив и отвечает."""
     return {"status": "ok", "version": "1.0.0"}
+
+
+@app.get("/health/ready")
+async def readiness():
+    """Readiness: доступны PostgreSQL и Redis (для балансировщика / оркестратора)."""
+    checks = {"database": "ok", "redis": "ok"}
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("readiness: database unavailable")
+        checks["database"] = "error"
+    try:
+        redis = await get_redis()
+        await redis.ping()
+    except Exception:
+        logger.exception("readiness: redis unavailable")
+        checks["redis"] = "error"
+
+    ok = all(v == "ok" for v in checks.values())
+    return JSONResponse(status_code=200 if ok else 503, content={"status": "ok" if ok else "degraded", **checks})

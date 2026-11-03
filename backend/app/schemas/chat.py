@@ -17,6 +17,11 @@ class ChatCreate(BaseModel):
     member_ids: list[uuid.UUID] = Field(default_factory=list, max_length=MAX_MEMBERS_ON_CREATE)
 
 
+class ChatUpdate(BaseModel):
+    title: Optional[str] = Field(None, max_length=128)
+    description: Optional[str] = Field(None, max_length=500)
+
+
 class ChatRoleCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     color: Optional[str] = Field("#2AABEE", pattern=_COLOR_PATTERN)
