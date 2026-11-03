@@ -10,6 +10,7 @@
 очищается перед каждым тестом — не указывайте рабочую!
 """
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -44,7 +45,8 @@ def server(tmp_path_factory):
         "DATABASE_URL": TEST_DATABASE_URL,
         "REDIS_URL": TEST_REDIS_URL,
         "DEBUG": "True",
-        "SECRET_KEY": "integration-test-secret-key-0123456789abcdef",
+        # Случайный ключ на каждый прогон — в репозитории нет даже тестовых секретов
+        "SECRET_KEY": secrets.token_urlsafe(48),
         "UPLOAD_DIR": str(upload_dir),
         "SERVER_HOST": f"http://127.0.0.1:{port}",
         # Почта/SMS не настроены: коды читаются тестами прямо из Redis
