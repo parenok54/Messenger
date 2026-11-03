@@ -1,6 +1,6 @@
 import os
 import asyncio
-from fastapi import FastAPI, WebSocket, Query
+from fastapi import FastAPI, WebSocket, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
@@ -48,6 +48,31 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Типы, которые браузер может безопасно показать inline (не исполняются).
+_INLINE_UPLOAD_PREFIXES = ("image/", "video/", "audio/")
+_INLINE_UPLOAD_TYPES = {"application/pdf"}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+
+    if request.url.path.startswith("/uploads/"):
+        # Пользовательский контент: никаких скриптов, даже если браузер
+        # сочтёт файл документом. sandbox изолирует его от origin API.
+        response.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+        response.headers["X-Frame-Options"] = "DENY"
+        content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if not (content_type.startswith(_INLINE_UPLOAD_PREFIXES) or content_type in _INLINE_UPLOAD_TYPES) \
+                or content_type == "image/svg+xml":
+            response.headers["Content-Disposition"] = "attachment"
+    else:
+        response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
+
 # REST роутеры
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(users.router, prefix="/api/v1")
@@ -79,8 +104,12 @@ app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 # WebSocket
 @app.websocket("/ws")
-async def ws_endpoint(websocket: WebSocket, token: str = Query(...)):
-    await websocket_endpoint(websocket, token)
+async def ws_endpoint(
+    websocket: WebSocket,
+    token: str | None = Query(None),
+    ticket: str | None = Query(None),
+):
+    await websocket_endpoint(websocket, token=token, ticket=ticket)
 
 
 @app.get("/health")

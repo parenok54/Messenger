@@ -5,25 +5,30 @@ from sqlalchemy import select, func, desc
 from sqlalchemy.orm import selectinload
 from fastapi import HTTPException
 
-from app.models.message import Message, MessageReaction
+from app.models.message import Message, MessageReaction, MessageType
 from app.models.chat import Chat, ChatMember, ChatType, MemberRole
 from app.models.user import User
 from app.schemas.message import MessageCreate, MessageUpdate, MessagePage, MessageOut
 
 
-async def _check_access(chat_id: uuid.UUID, user_id: uuid.UUID, db: AsyncSession, is_send: bool = False):
-    result = await db.execute(
-        select(ChatMember, Chat).join(Chat, Chat.id == ChatMember.chat_id).where(
-            ChatMember.chat_id == chat_id, ChatMember.user_id == user_id
-        )
-    )
-    row = result.first()
+async def _check_access(
+    chat_id: uuid.UUID, user_id: uuid.UUID, db: AsyncSession, is_send: bool = False
+) -> tuple[ChatMember, Chat]:
+    from app.services.chat_service import get_membership, can_post_messages
+
+    row = await get_membership(chat_id, user_id, db)
     if not row:
         raise HTTPException(403, "Нет доступа к чату")
-    
+
     member, chat = row
-    if is_send and chat.type == ChatType.channel and member.role == MemberRole.member:
-        raise HTTPException(403, "Только администраторы могут публиковать в канале")
+    if is_send and not can_post_messages(member, chat):
+        if chat.type == ChatType.channel:
+            raise HTTPException(403, "Только администраторы могут публиковать в канале")
+        raise HTTPException(403, "Вам запрещено отправлять сообщения в этот чат")
+    return member, chat
+
+
+check_access = _check_access
 
 
 async def validate_reply_to(
@@ -49,7 +54,7 @@ async def send_message(
         chat_id=chat_id,
         sender_id=sender.id,
         content=data.content,
-        type=data.type,
+        type=MessageType.text,
         reply_to_id=data.reply_to_id,
     )
     db.add(msg)
@@ -97,7 +102,7 @@ async def get_messages(
 
     if before_id:
         before_msg = await db.get(Message, before_id)
-        if before_msg:
+        if before_msg and before_msg.chat_id == chat_id:
             query = query.where(Message.created_at < before_msg.created_at)
 
     result = await db.execute(query)
@@ -123,6 +128,8 @@ async def edit_message(
         raise HTTPException(403, "Можно редактировать только свои сообщения")
     if msg.is_deleted:
         raise HTTPException(400, "Нельзя редактировать удалённое сообщение")
+    if msg.type == MessageType.system:
+        raise HTTPException(400, "Нельзя редактировать системное сообщение")
 
     msg.content = data.content
     msg.is_edited = True
@@ -145,12 +152,33 @@ async def delete_message(message_id: uuid.UUID, user: User, db: AsyncSession):
     msg = await db.get(Message, message_id)
     if not msg:
         raise HTTPException(404, "Сообщение не найдено")
-    if msg.sender_id != user.id:
-        raise HTTPException(403, "Можно удалять только свои сообщения")
+    if msg.is_deleted:
+        return
 
+    if msg.sender_id != user.id:
+        # Чужие сообщения могут удалять модераторы группы/канала
+        from app.services.chat_service import get_membership, can_delete_others_messages
+
+        row = await get_membership(msg.chat_id, user.id, db)
+        if not row or not can_delete_others_messages(*row):
+            raise HTTPException(403, "Можно удалять только свои сообщения")
+
+    file_url = msg.file_url
     msg.is_deleted = True
     msg.content = None
+    # Удалённое сообщение не должно оставлять доступным вложение
+    msg.file_url = None
+    msg.file_name = None
+    msg.file_size = None
     await db.commit()
+
+    if file_url:
+        from app.core.storage import delete_file
+
+        try:
+            await delete_file(file_url)
+        except OSError:
+            pass
 
 
 async def toggle_reaction(

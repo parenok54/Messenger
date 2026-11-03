@@ -1,26 +1,28 @@
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Literal, Optional
 
 
 class SendCodeRequest(BaseModel):
-    identifier: Optional[str] = None  # Номер телефона или Email
-    phone: Optional[str] = None       # Для обратной совместимости
-    email: Optional[str] = None
-    purpose: Optional[str] = "login"  # "login" | "register"
-    reg_phone: Optional[str] = None   # Обязательный телефон при регистрации по email
-    display_name: Optional[str] = None
-    link_email: Optional[str] = None  # Почта для привязки к аккаунту без email
+    identifier: Optional[str] = Field(None, max_length=128)  # Номер телефона или Email
+    phone: Optional[str] = Field(None, max_length=32)        # Для обратной совместимости
+    email: Optional[str] = Field(None, max_length=128)
+    purpose: Literal["login", "register"] = "login"
+    reg_phone: Optional[str] = Field(None, max_length=32)    # Обязательный телефон при регистрации по email
+    display_name: Optional[str] = Field(None, max_length=64)
+    link_email: Optional[str] = Field(None, max_length=128)  # Почта для привязки к аккаунту без email
 
 
 class VerifyCodeRequest(BaseModel):
-    identifier: Optional[str] = None
-    phone: Optional[str] = None
-    email: Optional[str] = None
-    code: str
-    display_name: Optional[str] = None  # При регистрации
-    username: Optional[str] = None      # При регистрации
-    reg_phone: Optional[str] = None     # Обязательный телефон при регистрации
-    link_email: Optional[str] = None    # Почта для привязки к аккаунту при верификации
+    identifier: Optional[str] = Field(None, max_length=128)
+    phone: Optional[str] = Field(None, max_length=32)
+    email: Optional[str] = Field(None, max_length=128)
+    code: str = Field(..., max_length=16)
+    display_name: Optional[str] = Field(None, max_length=64)  # При регистрации
+    username: Optional[str] = Field(None, max_length=33)      # При регистрации
+    # Устаревшие поля: сервер их игнорирует и берёт данные, сохранённые
+    # на шаге send-code (иначе можно было подменить телефон/почту после проверки).
+    reg_phone: Optional[str] = Field(None, max_length=32)
+    link_email: Optional[str] = Field(None, max_length=128)
 
 
 class TokenResponse(BaseModel):
@@ -30,21 +32,28 @@ class TokenResponse(BaseModel):
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str = Field(..., max_length=2048)
 
 
 class LoginPasswordRequest(BaseModel):
-    login: str = Field(..., description="Телефон, имя пользователя или email")
-    password: str = Field(..., min_length=4, description="Пароль пользователя")
+    login: str = Field(..., min_length=1, max_length=128, description="Телефон, имя пользователя или email")
+    password: str = Field(..., min_length=1, max_length=128, description="Пароль пользователя")
 
 
 class RegisterPasswordRequest(BaseModel):
-    username: str = Field(..., min_length=3, max_length=32)
+    # Детальная проверка (формат username, длина пароля) — в сервисе,
+    # чтобы фронтенд получал понятное сообщение об ошибке.
+    username: str = Field(..., min_length=1, max_length=33)
     display_name: str = Field(..., min_length=1, max_length=64)
-    password: str = Field(..., min_length=4, max_length=128)
-    phone: Optional[str] = None
-    email: Optional[str] = None
+    password: str = Field(..., min_length=1, max_length=128)
+    phone: Optional[str] = Field(None, max_length=32)
+    email: Optional[str] = Field(None, max_length=128)
 
 
 class DemoLoginRequest(BaseModel):
-    user_type: str = Field(..., description="Идентификатор демо-пользователя: alex, anna, guest")
+    user_type: str = Field(..., max_length=32, description="Идентификатор демо-пользователя: alex, anna, guest")
+
+
+class WsTicketResponse(BaseModel):
+    ticket: str
+    expires_in: int

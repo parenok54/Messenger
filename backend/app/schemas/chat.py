@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import datetime
 from typing import Optional
 import uuid
@@ -6,35 +6,39 @@ from app.schemas.user import UserPublic
 from app.models.chat import ChatType, MemberRole
 
 
+MAX_MEMBERS_ON_CREATE = 200
+_COLOR_PATTERN = r"^#[0-9a-fA-F]{3,8}$"
+
+
 class ChatCreate(BaseModel):
     type: ChatType = ChatType.private
-    title: Optional[str] = None
-    description: Optional[str] = None
-    member_ids: list[uuid.UUID] = []
+    title: Optional[str] = Field(None, max_length=128)
+    description: Optional[str] = Field(None, max_length=500)
+    member_ids: list[uuid.UUID] = Field(default_factory=list, max_length=MAX_MEMBERS_ON_CREATE)
 
 
 class ChatRoleCreate(BaseModel):
-    name: str
-    color: Optional[str] = "#2AABEE"
+    name: str = Field(..., min_length=1, max_length=64)
+    color: Optional[str] = Field("#2AABEE", pattern=_COLOR_PATTERN)
     can_manage_roles: bool = False
     can_manage_members: bool = False
     can_delete_messages: bool = False
     can_pin_messages: bool = False
     can_change_info: bool = False
     can_post_messages: bool = True
-    position: Optional[int] = 0
+    position: Optional[int] = Field(0, ge=0, le=10_000)
 
 
 class ChatRoleUpdate(BaseModel):
-    name: Optional[str] = None
-    color: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=64)
+    color: Optional[str] = Field(None, pattern=_COLOR_PATTERN)
     can_manage_roles: Optional[bool] = None
     can_manage_members: Optional[bool] = None
     can_delete_messages: Optional[bool] = None
     can_pin_messages: Optional[bool] = None
     can_change_info: Optional[bool] = None
     can_post_messages: Optional[bool] = None
-    position: Optional[int] = None
+    position: Optional[int] = Field(None, ge=0, le=10_000)
 
 
 class ChatRoleOut(BaseModel):
@@ -57,7 +61,7 @@ class ChatRoleOut(BaseModel):
 class MemberRoleUpdate(BaseModel):
     role: Optional[MemberRole] = None
     custom_role_id: Optional[uuid.UUID] = None
-    custom_title: Optional[str] = None
+    custom_title: Optional[str] = Field(None, max_length=64)
     can_manage_roles: Optional[bool] = None
     can_manage_members: Optional[bool] = None
     can_delete_messages: Optional[bool] = None

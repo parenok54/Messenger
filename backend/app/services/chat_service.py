@@ -30,6 +30,52 @@ def has_permission(member: ChatMember, perm_name: str) -> bool:
     return False
 
 
+def can_post_messages(member: ChatMember, chat: Chat) -> bool:
+    """Может ли участник писать в чат."""
+    if member.role == MemberRole.owner:
+        return True
+    if chat.type == ChatType.channel:
+        # В канале публикуют только администраторы
+        return member.role == MemberRole.admin
+    # В личных и групповых чатах можно ограничить отправку («мут»)
+    if member.can_post_messages is False:
+        return False
+    if member.custom_role is not None and member.custom_role.can_post_messages is False:
+        return False
+    return True
+
+
+def can_pin_messages(member: ChatMember, chat: Chat) -> bool:
+    if chat.type == ChatType.private:
+        return True
+    return has_permission(member, "can_pin_messages")
+
+
+def can_delete_others_messages(member: ChatMember, chat: Chat) -> bool:
+    if chat.type == ChatType.private:
+        return False
+    return has_permission(member, "can_delete_messages")
+
+
+async def get_membership(
+    chat_id: uuid.UUID, user_id: uuid.UUID, db: AsyncSession
+) -> tuple[ChatMember, Chat] | None:
+    """(участник, чат) с загруженной кастомной ролью, или None если не участник."""
+    result = await db.execute(
+        select(ChatMember, Chat)
+        .join(Chat, Chat.id == ChatMember.chat_id)
+        .where(ChatMember.chat_id == chat_id, ChatMember.user_id == user_id)
+        .options(selectinload(ChatMember.custom_role))
+    )
+    row = result.first()
+    return (row[0], row[1]) if row else None
+
+
+def _grants_role_management(member: ChatMember) -> bool:
+    """Участник обладает правом управления ролями (напрямую, через роль или как владелец)."""
+    return has_permission(member, "can_manage_roles")
+
+
 async def _load_chat_with_members(chat_id: uuid.UUID, db: AsyncSession) -> Chat:
     """Загружает чат с участниками и их профилями (избегает lazy-load)."""
     result = await db.execute(
@@ -47,6 +93,15 @@ async def _load_chat_with_members(chat_id: uuid.UUID, db: AsyncSession) -> Chat:
 
 
 async def create_chat(data: ChatCreate, current_user: User, db: AsyncSession) -> Chat:
+    # Без дублей и без себя — иначе ошибка первичного ключа (500)
+    member_ids: list[uuid.UUID] = []
+    for member_id in data.member_ids:
+        if member_id != current_user.id and member_id not in member_ids:
+            member_ids.append(member_id)
+
+    title = (data.title or "").strip() or None
+    description = (data.description or "").strip() or None
+
     if data.type == ChatType.private:
         if len(data.member_ids) != 1:
             raise HTTPException(400, "Личный чат должен содержать ровно 1 собеседника")
@@ -67,14 +122,23 @@ async def create_chat(data: ChatCreate, current_user: User, db: AsyncSession) ->
                     select(ChatMember.chat_id).where(ChatMember.user_id == other_id)
                 )
             )
-            .options(selectinload(Chat.members).selectinload(ChatMember.user))
             .limit(1)
         )
-        existing_row = existing.first()
-        if existing_row:
-            return existing_row[0]
+        existing_chat = existing.scalars().first()
+        if existing_chat:
+            return await _load_chat_with_members(existing_chat.id, db)
+        title = None
+        description = None
+    elif not title:
+        raise HTTPException(400, "Укажите название группы или канала")
 
-    chat = Chat(type=data.type, title=data.title, description=data.description, created_by=current_user.id)
+    users_res = await db.execute(select(User.id).where(User.id.in_(member_ids)))
+    found_ids = set(users_res.scalars().all())
+    missing = [str(m) for m in member_ids if m not in found_ids]
+    if missing:
+        raise HTTPException(404, "Пользователь не найден")
+
+    chat = Chat(type=data.type, title=title, description=description, created_by=current_user.id)
     db.add(chat)
     await db.flush()
 
@@ -82,10 +146,7 @@ async def create_chat(data: ChatCreate, current_user: User, db: AsyncSession) ->
     db.add(ChatMember(chat_id=chat.id, user_id=current_user.id, role=MemberRole.owner))
 
     # Добавить остальных участников
-    for member_id in data.member_ids:
-        result = await db.execute(select(User).where(User.id == member_id))
-        if not result.scalar_one_or_none():
-            raise HTTPException(404, f"Пользователь {member_id} не найден")
+    for member_id in member_ids:
         db.add(ChatMember(chat_id=chat.id, user_id=member_id, role=MemberRole.member))
 
     await db.commit()
@@ -190,6 +251,10 @@ async def pin_message(
     db: AsyncSession,
 ) -> Chat:
     chat = await get_chat(chat_id, current_user.id, db)
+    current_member = next((m for m in chat.members if m.user_id == current_user.id), None)
+    if not current_member or not can_pin_messages(current_member, chat):
+        raise HTTPException(403, "У вас нет прав на закрепление сообщений")
+
     if message_id is not None:
         msg_res = await db.execute(
             select(Message)
@@ -281,9 +346,13 @@ async def remove_member(
             raise HTTPException(403, "У вас нет прав на удаление участников")
         if target_member.role == MemberRole.owner:
             raise HTTPException(403, "Нельзя удалить владельца чата")
-        if current_member.role == MemberRole.admin and target_member.role == MemberRole.admin:
-            if not has_permission(current_member, "can_manage_roles"):
-                raise HTTPException(403, "Администратор не может удалить другого администратора")
+        if current_member.role != MemberRole.owner:
+            # Не-владелец не может удалить того, кто не ниже его по положению:
+            # администраторов и участников с правом управления ролями.
+            if target_member.role == MemberRole.admin and not _grants_role_management(current_member):
+                raise HTTPException(403, "Нельзя удалить администратора без права управления ролями")
+            if _grants_role_management(target_member):
+                raise HTTPException(403, "Только владелец может удалить участника с правом управления ролями")
 
     await db.delete(target_member)
     await db.commit()
@@ -327,19 +396,33 @@ async def update_member_role(
     if target_member.role == MemberRole.owner:
         raise HTTPException(403, "Нельзя изменить роль владельца чата")
 
-    # Если текущий пользователь не владелец, он не может назначать владельца или выдавать право управления ролями
-    if current_member.role != MemberRole.owner:
+    is_owner = current_member.role == MemberRole.owner
+    zero_uuid = uuid.UUID(int=0)
+
+    # Если текущий пользователь не владелец, он не может назначать владельца,
+    # выдавать право управления ролями (ни напрямую, ни через кастомную роль)
+    # и менять тех, у кого это право уже есть (равных или старших).
+    if not is_owner:
         if role_update.role == MemberRole.owner:
             raise HTTPException(403, "Только владелец может передать права владельца")
-        if role_update.can_manage_roles is True:
-            raise HTTPException(403, "Только владелец чата может наделять правом управления ролями")
+        if role_update.can_manage_roles is not None:
+            raise HTTPException(403, "Только владелец чата может управлять правом управления ролями")
+        if _grants_role_management(target_member):
+            raise HTTPException(403, "Только владелец может изменять участников с правом управления ролями")
+        if role_update.custom_role_id is not None and role_update.custom_role_id != zero_uuid:
+            new_role = next((r for r in chat.roles if r.id == role_update.custom_role_id), None)
+            if new_role is not None and new_role.can_manage_roles:
+                raise HTTPException(403, "Только владелец может назначать роль с правом управления ролями")
 
     if role_update.role is not None:
+        if role_update.role == MemberRole.owner:
+            # Передача владения: у чата остаётся ровно один владелец
+            current_member.role = MemberRole.admin
         target_member.role = role_update.role
 
     # Привязка кастомной роли
     if role_update.custom_role_id is not None:
-        if role_update.custom_role_id == uuid.UUID(int=0):
+        if role_update.custom_role_id == zero_uuid:
             target_member.custom_role_id = None
         else:
             role_exists = any(r.id == role_update.custom_role_id for r in chat.roles)
@@ -350,7 +433,7 @@ async def update_member_role(
         target_member.custom_role_id = None
 
     if role_update.custom_title is not None:
-        target_member.custom_title = role_update.custom_title
+        target_member.custom_title = role_update.custom_title.strip() or None
 
     # Точечные разрешения
     for field in ("can_manage_roles", "can_manage_members", "can_delete_messages", "can_pin_messages", "can_change_info", "can_post_messages"):
@@ -391,6 +474,8 @@ async def create_chat_role(chat_id: uuid.UUID, data: ChatRoleCreate, current_use
 
     if data.can_manage_roles and current_member.role != MemberRole.owner:
         raise HTTPException(403, "Только владелец может создавать роли с правом управления ролями")
+    if not data.name.strip():
+        raise HTTPException(400, "Укажите название роли")
 
     new_role = ChatRole(
         chat_id=chat_id,
@@ -429,12 +514,18 @@ async def update_chat_role(
     if not role:
         raise HTTPException(404, "Роль не найдена")
 
-    if data.can_manage_roles is not None and data.can_manage_roles != role.can_manage_roles:
-        if current_member.role != MemberRole.owner:
+    if current_member.role != MemberRole.owner:
+        if data.can_manage_roles is not None and data.can_manage_roles != role.can_manage_roles:
             raise HTTPException(403, "Только владелец может изменять право управления ролями")
+        if role.can_manage_roles:
+            raise HTTPException(403, "Только владелец может изменять роль с правом управления ролями")
 
     for field, val in data.model_dump(exclude_unset=True).items():
         if val is not None:
+            if field == "name":
+                val = val.strip()
+                if not val:
+                    raise HTTPException(400, "Укажите название роли")
             setattr(role, field, val)
 
     await db.commit()
@@ -460,6 +551,8 @@ async def delete_chat_role(
     role = next((r for r in chat.roles if r.id == role_id), None)
     if not role:
         raise HTTPException(404, "Роль не найдена")
+    if role.can_manage_roles and current_member.role != MemberRole.owner:
+        raise HTTPException(403, "Только владелец может удалить роль с правом управления ролями")
 
     await db.delete(role)
     await db.commit()
@@ -484,6 +577,14 @@ async def mark_chat_read(
     member = result.scalar_one_or_none()
     if not member:
         raise HTTPException(403, "Нет доступа к чату")
+
+    if message_id:
+        # Сообщение должно принадлежать этому чату (иначе FK-ошибка / подмена)
+        msg_res = await db.execute(
+            select(Message.id).where(Message.id == message_id, Message.chat_id == chat_id)
+        )
+        if not msg_res.scalar_one_or_none():
+            raise HTTPException(404, "Сообщение не найдено в этом чате")
 
     now = datetime.now(timezone.utc)
     member.last_read_at = now

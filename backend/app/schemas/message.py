@@ -1,19 +1,38 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 import uuid
 from app.models.message import MessageType
 from app.schemas.user import UserPublic
 
 
+MAX_MESSAGE_LENGTH = 4096
+MAX_EMOJI_LENGTH = 16
+
+
+def _clean_content(value: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("Сообщение не может быть пустым")
+    if len(value) > MAX_MESSAGE_LENGTH:
+        raise ValueError(f"Сообщение длиннее {MAX_MESSAGE_LENGTH} символов")
+    return value
+
+
 class MessageCreate(BaseModel):
-    content: Optional[str] = None
-    type: MessageType = MessageType.text
+    content: str
+    # Через этот эндпоинт — только текст. Медиа отправляются через /upload,
+    # а "system"-сообщения клиент создавать не может (иначе их можно подделать).
+    type: Literal[MessageType.text] = MessageType.text
     reply_to_id: Optional[uuid.UUID] = None
+
+    _check_content = field_validator("content")(lambda cls, v: _clean_content(v))
 
 
 class MessageUpdate(BaseModel):
     content: str
+
+    _check_content = field_validator("content")(lambda cls, v: _clean_content(v))
 
 
 class MessageReplyOut(BaseModel):
@@ -37,7 +56,7 @@ class ReactionOut(BaseModel):
 
 
 class ReactionToggle(BaseModel):
-    emoji: str
+    emoji: str = Field(..., min_length=1, max_length=MAX_EMOJI_LENGTH)
 
 
 class MessageOut(BaseModel):

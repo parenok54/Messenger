@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-me"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30  # 30 дней, как в Telegram
     REFRESH_TOKEN_EXPIRE_DAYS: int = 90
-    DEBUG: bool = True
+    # По умолчанию — продакшен-режим. Для локальной разработки DEBUG=True
+    # задаётся явно в backend/.env или в .env для docker-compose.
+    DEBUG: bool = False
 
     # База данных
     DATABASE_URL: str = "postgresql+asyncpg://postgres:password@localhost:5432/messenger"
@@ -57,8 +59,14 @@ class Settings(BaseSettings):
     )
     # Типы, которые формально матчатся белым списком, но опасны:
     # SVG/HTML/JS может содержать <script> → XSS при открытии в браузере.
-    BLOCKED_MESSAGE_CONTENT_TYPES: str = "image/svg+xml,image/svg,text/html,application/javascript,text/javascript"
-    BLOCKED_EXTENSIONS: str = "exe,bat,cmd,sh,php,py,js,html,htm,svg,vbs,msi,com,scr,pif"
+    BLOCKED_MESSAGE_CONTENT_TYPES: str = (
+        "image/svg+xml,image/svg,text/html,application/xhtml+xml,text/xml,application/xml,"
+        "text/xsl,application/javascript,text/javascript,application/x-javascript,text/ecmascript"
+    )
+    BLOCKED_EXTENSIONS: str = (
+        "exe,bat,cmd,sh,php,py,js,mjs,html,htm,xhtml,shtml,xht,xml,xsl,svg,svgz,"
+        "vbs,msi,com,scr,pif,jar,hta,ps1,lnk"
+    )
 
     # CORS
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:8081"
@@ -101,12 +109,7 @@ class Settings(BaseSettings):
             if not filename or "." not in filename:
                 return False
             ext = filename.rsplit(".", 1)[-1].lower().strip()
-            safe_exts = {
-                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "json",
-                "zip", "rar", "7z", "tar", "gz", "mp3", "ogg", "wav", "m4a", "flac",
-                "mp4", "webm", "mov", "avi", "mkv", "jpg", "jpeg", "png", "gif", "webp"
-            }
-            return ext in safe_exts
+            return ext in SAFE_FILE_EXTENSIONS
 
         return any(
             normalized.startswith(prefix.strip().lower())
@@ -116,20 +119,48 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=_ENV_FILE, extra="ignore")
 
 
+# Расширения, которые безопасно отдавать браузеру: ни одно из них не
+# интерпретируется как HTML/SVG/XML со скриптами. Только они могут попасть
+# в имя сохранённого файла — всё остальное сохраняется как .bin.
+SAFE_FILE_EXTENSIONS = frozenset({
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "txt", "csv", "json",
+    "zip", "rar", "7z", "tar", "gz",
+    "mp3", "ogg", "oga", "opus", "wav", "m4a", "aac", "flac", "weba",
+    "mp4", "webm", "mov", "avi", "mkv",
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "bmp",
+})
+
+
 settings = Settings()
 
 # Небезопасные значения SECRET_KEY, при которых подпись JWT скомпрометирована.
 UNSAFE_SECRET_KEYS = {"change-me", "your-super-secret-key-change-me-in-production", ""}
 
 
+MIN_SECRET_KEY_LENGTH = 32
+
+
 def ensure_secret_key_is_safe(secret_key: str, debug: bool) -> None:
     """
-    В продакшене (DEBUG=False) SECRET_KEY не должен быть значением по умолчанию —
-    иначе любой сможет подписать свой JWT и войти под чужим id.
+    В продакшене (DEBUG=False) SECRET_KEY не должен быть значением по умолчанию
+    и не должен быть коротким — иначе любой сможет подписать свой JWT
+    (или подобрать ключ) и войти под чужим id.
     """
-    if secret_key in UNSAFE_SECRET_KEYS and not debug:
+    if debug:
+        if secret_key in UNSAFE_SECRET_KEYS:
+            import warnings
+
+            warnings.warn(
+                "SECRET_KEY имеет небезопасное значение по умолчанию. "
+                "Это допустимо только для локальной разработки (DEBUG=True).",
+                stacklevel=2,
+            )
+        return
+
+    if secret_key in UNSAFE_SECRET_KEYS or len(secret_key) < MIN_SECRET_KEY_LENGTH:
         raise RuntimeError(
-            "SECRET_KEY не задан или имеет небезопасное значение по умолчанию. "
+            "SECRET_KEY не задан, слишком короткий (меньше 32 символов) или имеет "
+            "небезопасное значение по умолчанию. "
             "Сгенерируй надёжный ключ: python -c \"import secrets; print(secrets.token_urlsafe(48))\" "
             "и укажи его в переменной окружения SECRET_KEY."
         )

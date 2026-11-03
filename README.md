@@ -13,7 +13,7 @@
 [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js&logoColor=white)](https://nextjs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-7-DC382D&logo=redis&logoColor=white)](https://redis.io/)
-[![tests](https://img.shields.io/badge/tests-37%20passed-brightgreen)](#-testing)
+[![tests](https://img.shields.io/badge/tests-80%20passed-brightgreen)](#-testing)
 
 </div>
 
@@ -119,7 +119,7 @@ sender ──▶ publish_to_user(bob) ──▶ Redis channel "user:{bob}"
 | **Backend** | FastAPI 0.115 · SQLAlchemy 2 (async) · asyncpg · Redis 7 · python-jose · phonenumbers |
 | **Frontend** | Next.js 14 (App Router) · React 18 · TypeScript · Zustand · Axios · Tailwind CSS |
 | **Infrastructure** | Docker Compose · PostgreSQL 16 · Redis 7 · Adminer |
-| **Testing** | pytest · pytest-asyncio (37 tests) |
+| **Testing** | pytest · pytest-asyncio (80 tests) |
 
 ---
 
@@ -156,9 +156,10 @@ docker compose up --build
 
 ### 3. Sign in
 
-`DEBUG=True` returns the OTP code directly in the `POST /auth/send-code` response, so no real
-SMS is needed — the login screen even auto-fills it. Open **two browser windows**
-(one incognito) with different phone numbers to watch real-time delivery and calls work.
+The quickest way in is the **demo login** buttons (`alex`, `anna`, `guest`) on the login screen.
+For code-based sign-in without SMTP configured, `DEBUG=True` prints the code to the backend log.
+Open **two browser windows** (one incognito) with different accounts to watch real-time delivery
+and calls work.
 
 ---
 
@@ -290,15 +291,20 @@ frontend/
 
 Built with real-world concerns in mind, even as a portfolio piece:
 
-- **Passwordless auth** — no passwords to leak. OTP codes live in Redis with a 5-minute TTL. In production, real SMS goes through Twilio (in `DEBUG` the code is returned in the API for local dev only).
-- **Upload hardening** — server-side MIME allow-list, an SVG block-list (SVG can carry script → XSS), size caps, and file extensions derived from the *validated MIME type* rather than the client filename. `delete_file` guards against path traversal.
-- **Authorization on every write** — chat membership is checked before posting / reading / typing; edits and deletes confirm the message belongs to the chat in the URL; call signalling requires the two users to actually share a private chat.
-- **Input safety** — `ilike` search escapes `%` / `_` / `\` so user input can't break the `LIKE` pattern; malformed UUIDs in WS frames are rejected without dropping the connection.
-- **Secrets** — Compose refuses to boot without `SECRET_KEY` / `POSTGRES_PASSWORD`, and the backend refuses to start in production with the default key. `.env` files are git-ignored.
+- **Code-based sign-in** — one-time 6-digit codes (CSPRNG) live in Redis for 5 minutes, are compared in constant time, and are burned after 5 wrong attempts. A typo doesn't burn the code. Codes are logged **only** in `DEBUG` (when SMTP/SMS isn't configured).
+- **No account takeover via e-mail linking** — a legacy phone-only account can attach an e-mail only after confirming a code sent **to that phone**, never to the e-mail the requester typed. Changing e-mail on a signed-in account also requires a code (`/users/me/email/*`). Registration data is fixed at the `send-code` step and can't be swapped at `verify`.
+- **Rate limiting** (Redis, shared across workers) on sending codes, verifying, password login, registration, demo login and token refresh. Password checks run against a dummy hash for unknown logins, so response time doesn't reveal which logins exist.
+- **Revocable sessions** — every token carries a session version; `logout` bumps it, invalidating refresh *and* still-valid access tokens, and closes open WebSockets.
+- **WebSocket** — connect with a one-time 60-second ticket (`POST /auth/ws-ticket` → `/ws?ticket=…`) instead of putting the JWT into the URL. Frames are size- and rate-limited; one failing handler can't drop the connection; the same validation and permission checks as REST apply.
+- **Upload hardening** — server-side MIME allow-list with a block-list for markup (SVG/HTML/XML/XHTML/JS), file extensions taken only from a safe list, streamed size limits, sanitized display names. Avatars are verified by magic bytes. `/uploads` is served with `nosniff`, a sandboxing CSP and `Content-Disposition: attachment` for anything that isn't media. Deleting a message deletes its attachment.
+- **Authorization on every write** — chat membership is checked before posting / reading / typing; muted members can't post; pinning and deleting others' messages require the matching permission; role management follows a hierarchy (only the owner can grant role management — directly or via a custom role — or touch members who hold it; ownership transfer leaves exactly one owner); call signalling requires the two users to share a chat.
+- **Input safety** — length limits on every user-supplied string, `ilike` search escapes `%` / `_` / `\\`, malformed UUIDs and bad payloads return 4xx instead of 500.
+- **Secrets & deployment** — the backend refuses to start with `DEBUG=False` and a default or short (< 32 chars) `SECRET_KEY`; `DEBUG` is off unless set explicitly. Compose doesn't publish Redis at all and binds Postgres / Adminer to `127.0.0.1`.
+- **Demo login** (`alex` / `anna` / `guest`) is intentionally open so the app can be shown without signing up.
 
 **Known trade-offs** (left intentionally, listed honestly):
 - `/uploads` is served unauthenticated — safe here only because filenames are unguessable UUIDs. In production I'd front it with signed URLs / a CDN.
-- The JWT travels in the WebSocket query string (a browser WebSocket limitation). Production should use a short-lived ticket or a cookie.
+- `?token=` on the WebSocket is still accepted for backward compatibility until the frontend switches to tickets.
 
 ---
 
@@ -309,8 +315,9 @@ cd backend
 pytest
 ```
 
-37 unit tests covering `SECRET_KEY` handling, the upload MIME allow-list / block-list,
-extension mapping, JWT round-trips and UUID parsing. They caught real bugs while being
+80 unit tests covering `SECRET_KEY` handling, the upload MIME allow-list / block-list,
+extension mapping, file-name sanitizing, image signature checks, schema limits,
+chat permission rules, JWT round-trips and UUID parsing. They caught real bugs while being
 written — e.g. the SVG gap in the allow-list.
 
 ---

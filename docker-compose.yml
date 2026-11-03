@@ -51,8 +51,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: ${POSTGRES_DB:-messenger}
+    # Только localhost: база не должна быть доступна из интернета
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -66,8 +67,9 @@ services:
     image: redis:7-alpine
     container_name: messenger_redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    # Порт наружу не публикуется: в Redis лежат OTP-коды и refresh-токены,
+    # а пароля у него нет. Backend ходит в Redis по внутренней сети compose.
+    # Для отладки с хоста: docker compose exec redis redis-cli
     volumes:
       - redis_data:/data
     healthcheck:
@@ -81,8 +83,9 @@ services:
     image: adminer:latest
     container_name: messenger_adminer
     restart: unless-stopped
+    # Adminer — только с localhost
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       - db
 

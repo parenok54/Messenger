@@ -1,16 +1,15 @@
 import uuid
 from typing import Optional
-from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.storage import upload_file
+from app.core.storage import read_upload_limited, sanitize_filename, upload_file
 from app.models.user import User
 from app.models.message import Message, MessageType
-from app.models.chat import Chat, ChatType, MemberRole
 from app.schemas.message import (
     MessageCreate,
     MessageUpdate,
@@ -56,12 +55,12 @@ async def _ensure_message_in_chat(
 async def get_messages(
     chat_id: uuid.UUID,
     before_id: Optional[uuid.UUID] = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """История сообщений с пагинацией (cursor-based)."""
-    return await message_service.get_messages(chat_id, current_user.id, db, before_id, min(limit, 100))
+    return await message_service.get_messages(chat_id, current_user.id, db, before_id, limit)
 
 
 @router.post("", response_model=MessageOut)
@@ -84,40 +83,23 @@ async def send_file(
     db: AsyncSession = Depends(get_db),
 ):
     """Отправить файл/медиа."""
-    ct = file.content_type or ""
-    if not settings.is_allowed_message_content_type(ct, file.filename):
+    ct = (file.content_type or "").split(";", 1)[0].strip().lower()
+    display_name = sanitize_filename(file.filename)
+    if not settings.is_allowed_message_content_type(ct, display_name):
         raise HTTPException(400, "Недопустимый тип файла")
 
-    file_bytes = await file.read()
-    if len(file_bytes) > settings.MAX_MESSAGE_FILE_SIZE:
-        raise HTTPException(400, "Файл слишком большой (макс. 25 МБ)")
-    if not file_bytes:
-        raise HTTPException(400, "Пустой файл")
+    # Сначала права — чтобы не принимать файлы от тех, кому писать нельзя
+    await message_service.check_access(chat_id, current_user.id, db, is_send=True)
 
-    from app.models.chat import ChatMember
-
-    # Проверить доступ
-    result = await db.execute(
-        select(ChatMember, Chat)
-        .join(Chat, Chat.id == ChatMember.chat_id)
-        .where(
-            ChatMember.chat_id == chat_id, ChatMember.user_id == current_user.id
-        )
-    )
-    membership = result.first()
-    if not membership:
-        raise HTTPException(403, "Нет доступа к чату")
-    member, chat = membership
-    if chat.type == ChatType.channel and member.role == MemberRole.member:
-        raise HTTPException(403, "Только администраторы могут публиковать в канале")
+    file_bytes = await read_upload_limited(file, settings.MAX_MESSAGE_FILE_SIZE)
 
     if reply_to_id:
         await message_service.validate_reply_to(reply_to_id, chat_id, db)
 
-    url = await upload_file(file_bytes, file.filename, ct)
+    url = await upload_file(file_bytes, display_name, ct)
 
     # Определить тип сообщения
-    fn_lower = (file.filename or "").lower()
+    fn_lower = display_name.lower()
     is_voice = fn_lower.startswith("voice_") or "voice" in fn_lower or fn_lower.endswith(".opus")
     if ct.startswith("image/"):
         msg_type = MessageType.image
@@ -133,7 +115,7 @@ async def send_file(
         sender_id=current_user.id,
         type=msg_type,
         file_url=url,
-        file_name=file.filename,
+        file_name=display_name,
         file_size=len(file_bytes),
         reply_to_id=reply_to_id,
     )

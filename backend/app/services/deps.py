@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from app.core.database import get_db
 from app.core.security import verify_token
+from app.core.sessions import is_token_current
 from app.models.user import User
 
 bearer_scheme = HTTPBearer()
@@ -36,10 +37,23 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Токен отозван (пользователь вышел из аккаунта)
+    if not await is_token_current(payload):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Токен недействителен или истёк",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     result = await db.execute(select(User).where(User.id == parsed_id))
     user = result.scalar_one_or_none()
 
     if not user:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
+        # 401, а не 404: токен ссылается на несуществующего пользователя
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Токен недействителен или истёк",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     return user
