@@ -89,6 +89,7 @@ export interface MessageReplyInfo {
   content: string | null;
   type: MessageType;
   file_name: string | null;
+  is_deleted?: boolean;
 }
 
 export interface Reaction {
@@ -138,6 +139,17 @@ export type WsEvent =
   | { type: 'typing'; chat_id: string; user_id: string; action: 'start' | 'stop' }
   | { type: 'read_receipt'; chat_id: string; message_id?: string; user_id: string; read_at?: string }
   | { type: 'member_added'; chat_id: string; user_id: string; added_by: string }
+  | { type: 'member_removed'; chat_id: string; user_id: string; removed_by: string }
+  | { type: 'member_role_changed'; chat_id: string; user_id: string; new_role: MemberRole }
+  | { type: 'chat_roles_updated'; chat_id: string }
+  | {
+      type: 'chat_updated';
+      chat_id: string;
+      title: string | null;
+      description: string | null;
+      avatar_url: string | null;
+    }
+  | { type: 'chat_deleted'; chat_id: string; deleted_by: string }
   | { type: 'user_online'; user_id: string; is_online: boolean; last_seen?: string | null }
   | {
       type: 'call_offer';

@@ -13,7 +13,9 @@ class Settings(BaseSettings):
     # Приложение
     APP_NAME: str = "Messenger"
     SECRET_KEY: str = "change-me"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30  # 30 дней, как в Telegram
+    # Короткоживущий access-токен: фронтенд сам обновляет его по refresh-токену
+    # (REST — через интерцептор, WebSocket — переподключением по новому билету)
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 90
     # По умолчанию — продакшен-режим. Для локальной разработки DEBUG=True
     # задаётся явно в backend/.env или в .env для docker-compose.

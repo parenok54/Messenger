@@ -58,7 +58,8 @@
 - Stable cursor-based **history pagination** via `before_id` (keyset on `created_at, id`); chat list ordered by latest activity.
 
 **Real-time**
-- Live message delivery, typing indicators and read receipts.
+- Live message delivery, typing indicators and read receipts; membership, role and chat-info changes are reflected instantly for everyone.
+- Resilient connection: one-time WebSocket tickets, automatic reconnect with exponential backoff, catch-up of events missed while offline, and REST fallback when sending during a reconnect.
 - **Presence**: online/offline status that correctly handles multiple tabs and multiple server processes.
 - A single WebSocket connection per app instance, with automatic reconnect and keep-alive ping.
 
@@ -68,8 +69,8 @@
 
 **Auth**
 - Sign-in with a **one-time code** sent to e-mail (by e-mail or by phone number), or with **username / password**; one-click **demo accounts**.
-- JWT access tokens with **rotating refresh tokens** stored in Redis, revocable on logout; one-time **WebSocket tickets**.
-- Automatic token refresh on `401` via an Axios interceptor, with the refreshed token propagated to the WebSocket layer.
+- Short-lived (1 h) JWT access tokens with **rotating refresh tokens** stored in Redis, revocable on logout; one-time **WebSocket tickets**.
+- Single-flight token refresh on `401` (concurrent requests share one refresh, so token rotation never logs you out).
 
 ---
 
@@ -204,9 +205,19 @@ source is mounted), `UVICORN_WORKERS=N` runs several processes in production, an
 
 ```bash
 cd frontend
-npm install
-npm run dev
+npm ci
+npm run dev        # http://localhost:3000
 ```
+
+Checks (the same ones CI runs, `.github/workflows/frontend.yml`):
+
+```bash
+npx tsc --noEmit && npx next lint --max-warnings 0 && npm run build
+```
+
+`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_WS_URL` and the optional `NEXT_PUBLIC_TURN_*` variables are
+baked into the client bundle **at build time** — in Docker they are build args
+(see `docker-compose.yml`), so rebuild the image after changing them.
 
 </details>
 
@@ -311,14 +322,15 @@ backend/
 ```
 frontend/
 ├── app/
-│   ├── (auth)/login/    # phone + OTP flow
-│   └── (main)/page.tsx  # chat shell, search, modals
-├── components/chat/     # ChatList, ChatWindow, CallModal, IncomingCallBanner, …
-├── context/             # WebSocketContext
-├── hooks/useWebSocket.ts# single socket, reconnect, event → store
-├── lib/api.ts           # Axios + 401 refresh interceptor
-├── store/useStore.ts    # Zustand (auth + chat state)
-└── types/               # shared TS types & WS event union
+│   ├── (auth)/login/      # code / password / demo sign-in
+│   └── (main)/page.tsx    # chat shell, search, modals
+├── components/chat/       # ChatList, ChatWindow, ChatInfoModal, CallModal, ProfileModal, …
+├── context/               # WebSocketContext
+├── hooks/useWebSocket.ts  # single socket: tickets, backoff reconnect, catch-up, event → store
+├── lib/api.ts             # Axios + single-flight 401 refresh
+├── lib/permissions.ts     # chat permission rules mirrored from the backend (UI only)
+├── store/useStore.ts      # Zustand (auth + chat state), cleared on logout
+└── types/                 # shared TS types & WS event union
 ```
 
 </details>
@@ -373,11 +385,10 @@ on every push, plus `alembic check` to make sure every model change ships with a
 
 ## 🗺 Roadmap / known limitations
 
-- **Rich group/channel UI** — the WS + backend fully support groups & channels (roles, chat editing, deletion); the front-end leans toward the 1-to-1 experience and doesn't handle every event yet.
-- **Access-token lifetime** is 30 days; it should shrink once the front-end refreshes the WebSocket on expiry.
 - **Phone numbers at registration** aren't verified (that needs an SMS provider).
 - **End-to-end encryption** — messages are stored server-side; true E2E would be a major next step.
 - **Push notifications** for offline users (the FCM slot was anticipated in the original design).
+- **Calls through strict NAT** need a TURN server — set `NEXT_PUBLIC_TURN_URLS` / `_USERNAME` / `_CREDENTIAL` (e.g. coturn); only public STUN is configured by default.
 
 ---
 

@@ -39,6 +39,8 @@ export default function LoginPage() {
   const [loginPhone, setLoginPhone] = useState(lang === 'ky' ? '+996' : '+7');
   const [loginEmail, setLoginEmail] = useState('');
   const [maskedEmail, setMaskedEmail] = useState<string | null>(null);
+  // Текст сервера о том, куда ушёл код (почта или SMS при привязке почты)
+  const [loginCodeMessage, setLoginCodeMessage] = useState<string | null>(null);
   const [loginOtpDigits, setLoginOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [loginResendTimer, setLoginResendTimer] = useState(0);
 
@@ -81,6 +83,8 @@ export default function LoginPage() {
     if (regPhone === '+7' || regPhone === '+996' || regPhone === '+1') {
       setRegPhone(defaultPrefix);
     }
+    // Только при смене языка: введённый номер не трогаем
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang]);
 
   // Таймеры повторной отправки
@@ -203,10 +207,13 @@ export default function LoginPage() {
         return;
       }
 
-      const targetEm = res.data?.target_email || (loginNeedsEmail ? linkEmail.trim() : null);
+      const targetEm = res.data?.target_email || null;
       setMaskedEmail(targetEm);
+      setLoginCodeMessage(res.data?.detail || null);
       toast.success(
-        targetEm
+        res.data?.channel === 'phone'
+          ? 'Код подтверждения отправлен по SMS'
+          : targetEm
           ? `Код подтверждения отправлен на почту ${targetEm}`
           : 'Код подтверждения отправлен на вашу почту!'
       );
@@ -536,8 +543,8 @@ export default function LoginPage() {
                 <div className="rounded-2xl border border-sky-500/20 bg-[#242f3d]/70 p-3.5 text-center flex items-center justify-center space-x-2 text-xs text-sky-200 shadow-inner">
                   <Mail size={16} className="text-[#2AABEE] flex-shrink-0" />
                   <span>
-                    {loginNeedsEmail && linkEmail
-                      ? `Код отправлен на почту ${linkEmail}. После подтверждения она будет привязана к аккаунту.`
+                    {loginCodeMessage
+                      ? loginCodeMessage
                       : loginMethod === 'phone' && maskedEmail
                       ? `Код подтверждения отправлен на привязанную почту: ${maskedEmail}. Проверьте «Входящие» или «Спам».`
                       : `Код подтверждения отправлен на почту ${loginEmail || maskedEmail || ''}. Проверьте «Входящие» или «Спам».`}

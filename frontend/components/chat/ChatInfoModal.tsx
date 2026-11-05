@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   X,
   Phone,
@@ -30,12 +30,15 @@ import {
   Square,
   Sparkles,
   Tag,
+  Camera,
+  Loader2,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { Chat, ChatMember, ChatRole, Message, UserPublic, MemberRole } from '@/types';
 import { useAuthStore, useChatStore, useLanguageStore } from '@/store/useStore';
 import { chatsApi, usersApi } from '@/lib/api';
 import { formatUserStatus } from '@/lib/formatStatus';
+import { canChangeInfo as canChangeChatInfo } from '@/lib/permissions';
 import { MediaLightboxModal, MediaItem } from './MediaLightboxModal';
 import { VoiceWaveformPlayer } from './VoiceWaveformPlayer';
 
@@ -83,7 +86,18 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
     !!currentMember?.can_manage_roles ||
     !!currentMember?.custom_role?.can_manage_roles;
 
+  const canEditInfo = canChangeChatInfo(currentMember, chat);
+  const patchChat = useChatStore((s) => s.patchChat);
+
   const [activeTab, setActiveTab] = useState<TabType>(isPrivate ? 'media' : 'members');
+
+  // Редактирование названия / описания / аватара группы и канала
+  const [isEditingInfo, setIsEditingInfo] = useState(false);
+  const [infoTitle, setInfoTitle] = useState(chat.title || '');
+  const [infoDescription, setInfoDescription] = useState(chat.description || '');
+  const [isSavingInfo, setIsSavingInfo] = useState(false);
+  const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
+  const chatAvatarInputRef = useRef<HTMLInputElement>(null);
 
   // Lightbox для медиа
   const [lightboxOpen, setLightboxOpen] = useState(false);
@@ -119,12 +133,14 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
   const [memberCanManageMembers, setMemberCanManageMembers] = useState(false);
   const [memberCanDeleteMessages, setMemberCanDeleteMessages] = useState(false);
   const [memberCanPinMessages, setMemberCanPinMessages] = useState(false);
+  const [memberCanPost, setMemberCanPost] = useState(true);
   const [isSavingMember, setIsSavingMember] = useState(false);
 
   // Сброс при открытии
   useEffect(() => {
     if (isOpen) {
       setActiveTab(isPrivate ? 'media' : 'members');
+      setIsEditingInfo(false);
       setIsAddingMember(false);
       setSearchQuery('');
       setSearchResults([]);
@@ -241,6 +257,84 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
     }
   };
 
+  const startEditInfo = () => {
+    setInfoTitle(chat.title || '');
+    setInfoDescription(chat.description || '');
+    setIsEditingInfo(true);
+  };
+
+  const handleSaveInfo = async () => {
+    if (!infoTitle.trim()) {
+      toast.error('Название не может быть пустым');
+      return;
+    }
+    setIsSavingInfo(true);
+    try {
+      const res = await chatsApi.update(chat.id, {
+        title: infoTitle.trim(),
+        description: infoDescription.trim(),
+      });
+      patchChat(chat.id, { title: res.data.title, description: res.data.description });
+      setIsEditingInfo(false);
+      toast.success('Информация обновлена');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось сохранить');
+    } finally {
+      setIsSavingInfo(false);
+    }
+  };
+
+  const handleChatAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (chatAvatarInputRef.current) chatAvatarInputRef.current.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
+      toast.error('Выберите изображение (JPG, PNG, WebP)');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error('Файл слишком большой (максимум 5 МБ)');
+      return;
+    }
+    setIsUploadingAvatar(true);
+    try {
+      const res = await chatsApi.uploadAvatar(chat.id, file);
+      patchChat(chat.id, { avatar_url: res.data.avatar_url });
+      toast.success('Аватар обновлён');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось загрузить аватар');
+    } finally {
+      setIsUploadingAvatar(false);
+    }
+  };
+
+  const handleRemoveChatAvatar = async () => {
+    setIsUploadingAvatar(true);
+    try {
+      await chatsApi.deleteAvatar(chat.id);
+      patchChat(chat.id, { avatar_url: null });
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось удалить аватар');
+    } finally {
+      setIsUploadingAvatar(false);
+    }
+  };
+
+  const handleDeleteChat = async () => {
+    const kind = chat.type === 'channel' ? 'канал' : 'группу';
+    if (!confirm(`Удалить ${kind} «${chat.title || ''}» для всех участников? Все сообщения и файлы будут удалены без возможности восстановления.`)) {
+      return;
+    }
+    try {
+      await chatsApi.remove(chat.id);
+      removeChat(chat.id);
+      toast.success(chat.type === 'channel' ? 'Канал удалён' : 'Группа удалена');
+      onClose();
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось удалить чат');
+    }
+  };
+
   const handleLeaveChat = async () => {
     if (!currentUser) return;
     if (!confirm(lang === 'ky' ? 'Чаттан чыгууну каалайсызбы?' : lang === 'en' ? 'Leave this chat?' : 'Вы уверены, что хотите покинуть чат?')) {
@@ -251,8 +345,8 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
       removeChat(chat.id);
       toast.success(lang === 'ky' ? 'Сиз чаттан чыктыңыз' : lang === 'en' ? 'You left the chat' : 'Вы покинули чат');
       onClose();
-    } catch {
-      toast.error('Ошибка выхода из чата');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Ошибка выхода из чата');
     }
   };
 
@@ -340,6 +434,7 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
     setMemberCanManageMembers(!!member.can_manage_members);
     setMemberCanDeleteMessages(!!member.can_delete_messages);
     setMemberCanPinMessages(!!member.can_pin_messages);
+    setMemberCanPost(member.can_post_messages !== false);
     setMemberModalOpen(true);
   };
 
@@ -354,6 +449,7 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
         can_manage_members: memberCanManageMembers,
         can_delete_messages: memberCanDeleteMessages,
         can_pin_messages: memberCanPinMessages,
+        can_post_messages: memberCanPost,
       };
       if (isOwner) {
         payload.can_manage_roles = memberCanManageRoles;
@@ -363,8 +459,27 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
       updateChat(res.data);
       toast.success(lang === 'ky' ? 'Укуктар жаңыртылды' : lang === 'en' ? 'Permissions updated' : 'Права участника обновлены');
       setMemberModalOpen(false);
-    } catch {
-      toast.error('Ошибка обновления прав');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Ошибка обновления прав');
+    } finally {
+      setIsSavingMember(false);
+    }
+  };
+
+  const handleTransferOwnership = async () => {
+    if (!editingMember) return;
+    const name = editingMember.user.display_name || editingMember.user.username || 'участнику';
+    if (!confirm(`Передать права владельца ${name}? Вы станете администратором, отменить это сможет только новый владелец.`)) {
+      return;
+    }
+    setIsSavingMember(true);
+    try {
+      const res = await chatsApi.updateMemberRole(chat.id, editingMember.user.id, { role: 'owner' });
+      updateChat(res.data);
+      toast.success('Права владельца переданы');
+      setMemberModalOpen(false);
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось передать права');
     } finally {
       setIsSavingMember(false);
     }
@@ -432,9 +547,93 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
               {isPrivate && otherMember?.user.is_online && (
                 <span className="absolute bottom-1 right-1 h-4 w-4 rounded-full bg-emerald-500 ring-4 ring-[#17212b]" />
               )}
+              {canEditInfo && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => chatAvatarInputRef.current?.click()}
+                    disabled={isUploadingAvatar}
+                    title="Сменить аватар"
+                    aria-label="Сменить аватар"
+                    className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50 opacity-0 hover:opacity-100 focus:opacity-100 transition"
+                  >
+                    {isUploadingAvatar ? <Loader2 size={22} className="animate-spin" /> : <Camera size={22} />}
+                  </button>
+                  <input
+                    ref={chatAvatarInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/gif,image/webp"
+                    className="hidden"
+                    onChange={handleChatAvatarChange}
+                  />
+                </>
+              )}
             </div>
+            {canEditInfo && chat.avatar_url && (
+              <button
+                type="button"
+                onClick={handleRemoveChatAvatar}
+                disabled={isUploadingAvatar}
+                className="mb-2 text-[11px] text-gray-400 hover:text-red-400 transition"
+              >
+                Удалить аватар
+              </button>
+            )}
 
-            <h2 className="text-xl font-bold text-white">{title}</h2>
+            {isEditingInfo ? (
+              <div className="w-full space-y-2 text-left">
+                <input
+                  type="text"
+                  value={infoTitle}
+                  maxLength={128}
+                  onChange={(e) => setInfoTitle(e.target.value)}
+                  placeholder="Название"
+                  aria-label="Название чата"
+                  className="w-full rounded-xl bg-[#242f3d] px-3.5 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#2AABEE]"
+                />
+                <textarea
+                  value={infoDescription}
+                  maxLength={500}
+                  rows={3}
+                  onChange={(e) => setInfoDescription(e.target.value)}
+                  placeholder="Описание (необязательно)"
+                  aria-label="Описание чата"
+                  className="w-full resize-none rounded-xl bg-[#242f3d] px-3.5 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#2AABEE]"
+                />
+                <div className="flex justify-end space-x-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingInfo(false)}
+                    className="rounded-xl px-4 py-1.5 text-xs text-gray-400 hover:text-white transition"
+                  >
+                    {t.cancelBtn}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveInfo}
+                    disabled={isSavingInfo}
+                    className="rounded-xl bg-[#2AABEE] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#229ed9] transition disabled:opacity-50"
+                  >
+                    {isSavingInfo ? '...' : t.saveBtn}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center space-x-2">
+                <h2 className="text-xl font-bold text-white">{title}</h2>
+                {canEditInfo && (
+                  <button
+                    type="button"
+                    onClick={startEditInfo}
+                    title="Изменить название и описание"
+                    aria-label="Изменить название и описание"
+                    className="rounded-lg p-1.5 text-gray-400 hover:bg-gray-800 hover:text-[#2AABEE] transition"
+                  >
+                    <Pencil size={15} />
+                  </button>
+                )}
+              </div>
+            )}
             <p className="mt-0.5 text-xs">
               {isPrivate ? (
                 <span className={userStatus?.isOnline ? 'text-[#2AABEE] font-medium' : 'text-gray-400'}>
@@ -816,15 +1015,32 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
                   })}
                 </div>
 
-                {/* Leave Chat Button */}
-                <div className="pt-4 border-t border-gray-800/80">
-                  <button
-                    onClick={handleLeaveChat}
-                    className="flex w-full items-center justify-center space-x-2 rounded-xl bg-red-500/10 py-2.5 text-xs font-semibold text-red-400 hover:bg-red-500/20 transition"
-                  >
-                    <LogOut size={16} />
-                    <span>{t.leaveChat}</span>
-                  </button>
+                {/* Leave / Delete Chat */}
+                <div className="pt-4 border-t border-gray-800/80 space-y-2">
+                  {/* Владелец не может выйти, пока в чате есть другие участники (сначала передайте права) */}
+                  {(!isOwner || chat.members.length === 1) && (
+                    <button
+                      onClick={handleLeaveChat}
+                      className="flex w-full items-center justify-center space-x-2 rounded-xl bg-red-500/10 py-2.5 text-xs font-semibold text-red-400 hover:bg-red-500/20 transition"
+                    >
+                      <LogOut size={16} />
+                      <span>{t.leaveChat}</span>
+                    </button>
+                  )}
+                  {isOwner && (
+                    <button
+                      onClick={handleDeleteChat}
+                      className="flex w-full items-center justify-center space-x-2 rounded-xl border border-red-500/30 py-2.5 text-xs font-semibold text-red-400 hover:bg-red-500/15 transition"
+                    >
+                      <Trash2 size={16} />
+                      <span>{chat.type === 'channel' ? 'Удалить канал' : 'Удалить группу'}</span>
+                    </button>
+                  )}
+                  {isOwner && chat.members.length > 1 && (
+                    <p className="text-center text-[11px] text-gray-500">
+                      Чтобы выйти, сначала передайте права владельца другому участнику
+                    </p>
+                  )}
                 </div>
               </div>
             )}
@@ -1295,6 +1511,34 @@ export function ChatInfoModal({ isOpen, onClose, chat, messages }: ChatInfoModal
                 </button>
               </div>
             </div>
+
+            {/* Ограничение отправки сообщений (в каналах писать и так могут только админы) */}
+            {chat.type === 'group' && (
+              <label className="flex items-center justify-between p-2.5 rounded-xl bg-[#242f3d]/60 cursor-pointer hover:bg-[#242f3d] transition">
+                <div className="text-xs">
+                  <p className="font-semibold text-gray-200">Может отправлять сообщения</p>
+                  <p className="text-[10px] text-gray-400">Снимите, чтобы ограничить участника (мут)</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={memberCanPost}
+                  onChange={(e) => setMemberCanPost(e.target.checked)}
+                  className="h-4 w-4 rounded accent-[#2AABEE]"
+                />
+              </label>
+            )}
+
+            {isOwner && (
+              <button
+                type="button"
+                onClick={handleTransferOwnership}
+                disabled={isSavingMember}
+                className="flex w-full items-center justify-center space-x-2 rounded-xl border border-amber-500/30 bg-amber-500/10 py-2 text-xs font-semibold text-amber-400 hover:bg-amber-500/20 transition disabled:opacity-50"
+              >
+                <Crown size={14} />
+                <span>Передать права владельца</span>
+              </button>
+            )}
 
             {/* Кастомная роль */}
             {chat.roles && chat.roles.length > 0 && (
