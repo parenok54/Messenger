@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuthStore, useChatStore, useLanguageStore } from '@/store/useStore';
-import { usersApi, chatsApi } from '@/lib/api';
+import { usersApi, chatsApi, authApi } from '@/lib/api';
 import { ChatList } from '@/components/chat/ChatList';
 import { ChatWindow } from '@/components/chat/ChatWindow';
 import { CreateChatModal } from '@/components/chat/CreateChatModal';
@@ -100,18 +100,33 @@ export default function MainPage() {
       });
   }, [mounted, router, setUser, logout, loadChats]);
 
-  const handleSearch = async (query: string) => {
+  // Поиск с задержкой; ответ на устаревший запрос не перетирает актуальный
+  const searchSeqRef = useRef(0);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleSearch = (query: string) => {
     setSearchQuery(query);
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    const seq = ++searchSeqRef.current;
     if (query.trim().length < 2) {
       setSearchResults([]);
       return;
     }
-    try {
-      const res = await usersApi.search(query);
-      setSearchResults(res.data);
-    } catch {
-      // Игнорируем ошибку при наборе
-    }
+    searchTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await usersApi.search(query.trim());
+        if (seq === searchSeqRef.current) setSearchResults(res.data);
+      } catch {
+        // Игнорируем ошибку при наборе
+      }
+    }, 250);
+  };
+
+  const handleLogout = async () => {
+    // Сначала отзываем токены на сервере (закрываются и WebSocket на других
+    // устройствах этой сессии), затем чистим локальное состояние
+    await authApi.logout();
+    logout();
+    router.push('/login');
   };
 
   const handleCreatePrivateChat = async (targetUserId: string) => {
@@ -200,10 +215,7 @@ export default function MainPage() {
               <Plus size={20} />
             </button>
             <button
-              onClick={() => {
-                logout();
-                router.push('/login');
-              }}
+              onClick={handleLogout}
               title={t.logout}
               className="rounded-lg p-2 text-gray-400 hover:bg-gray-800 hover:text-red-400 transition"
             >
@@ -221,11 +233,13 @@ export default function MainPage() {
               value={searchQuery}
               onChange={(e) => handleSearch(e.target.value)}
               placeholder={t.searchPlaceholder}
+              maxLength={64}
               className="w-full rounded-xl bg-[#242f3d] py-2 pl-9 pr-9 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-1.5 focus:ring-[#2AABEE] transition"
             />
             {searchQuery && (
               <button
                 onClick={() => {
+                  searchSeqRef.current++;
                   setSearchQuery('');
                   setSearchResults([]);
                 }}
@@ -245,7 +259,10 @@ export default function MainPage() {
               {searchResults.map((u) => (
                 <div
                   key={u.id}
-                  onClick={() => handleCreatePrivateChat(u.id)}
+                  onClick={() => {
+                    searchSeqRef.current++;
+                    handleCreatePrivateChat(u.id);
+                  }}
                   className="flex cursor-pointer items-center space-x-2.5 rounded-lg px-2.5 py-2 hover:bg-[#2b5278] transition"
                 >
                   <div className="relative flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-gradient-to-tr from-blue-600 to-cyan-400 font-bold text-white text-xs">

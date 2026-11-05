@@ -1,35 +1,71 @@
+import asyncio
+import hmac
+import json
+import logging
 import re
 import secrets
+import smtplib
 import string
-from datetime import datetime, timedelta, timezone
-from fastapi import HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_
-import phonenumbers
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 
-from app.models.user import User
-from app.schemas.auth import (
-    SendCodeRequest,
-    VerifyCodeRequest,
-    TokenResponse,
-    LoginPasswordRequest,
-    RegisterPasswordRequest,
-    DemoLoginRequest,
-)
+import httpx
+import phonenumbers
+from fastapi import HTTPException
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import rate_limit
+from app.core.config import settings
+from app.core.redis import get_redis
 from app.core.security import (
     create_access_token,
     create_refresh_token,
-    verify_token,
     hash_password,
     verify_password,
+    verify_token,
 )
-from app.core.redis import get_redis
-from app.core.config import settings
+from app.core.sessions import bump_token_version, get_token_version
+from app.models.user import User
+from app.services.tg_bot_service import send_telegram_otp
+from app.schemas.auth import (
+    LoginPasswordRequest,
+    RegisterPasswordRequest,
+    SendCodeRequest,
+    TokenResponse,
+    VerifyCodeRequest,
+    WsTicketResponse,
+)
 
+logger = logging.getLogger(__name__)
 
 OTP_TTL_SECONDS = 300  # 5 минут
-EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+OTP_MAX_ATTEMPTS = 5
+OTP_ATTEMPTS_WINDOW = 600
 
+# Лимиты на отправку кодов и вход (окно, сек → максимум запросов)
+SEND_CODE_PER_TARGET = (5, 900)      # 5 писем на один адрес / номер за 15 минут
+SEND_CODE_PER_IP = (30, 3600)
+VERIFY_PER_IP = (60, 600)
+LOGIN_PER_ACCOUNT = (10, 900)        # 10 попыток пароля на аккаунт за 15 минут
+LOGIN_PER_IP = (50, 900)
+REGISTER_PER_IP = (20, 3600)
+DEMO_PER_IP = (60, 600)
+REFRESH_PER_IP = (120, 600)
+
+WS_TICKET_TTL_SECONDS = 60
+MIN_PASSWORD_LENGTH = 8
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+USERNAME_REGEX = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{2,31}$")
+
+# Хеш-заглушка: проверяем пароль даже для несуществующего пользователя,
+# чтобы по времени ответа нельзя было узнать, существует ли логин.
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+# ─── Нормализация и валидация ────────────────────────────────────────────────
 
 def _normalize_phone(phone: str) -> str:
     try:
@@ -41,19 +77,34 @@ def _normalize_phone(phone: str) -> str:
         raise HTTPException(status_code=400, detail="Неверный формат номера телефона")
 
 
-def _resolve_identifier(raw: str) -> tuple[str, str]:
+def _normalize_email(email: str) -> str:
+    val = (email or "").strip().lower()
+    if not EMAIL_REGEX.match(val):
+        raise HTTPException(status_code=400, detail="Неверный формат адреса электронной почты")
+    return val
+
+
+def normalize_username(raw: str) -> str:
+    """Проверить и нормализовать username (хранится в нижнем регистре)."""
+    username = (raw or "").strip().lstrip("@")
+    if not USERNAME_REGEX.match(username):
+        raise HTTPException(
+            status_code=400,
+            detail="Имя пользователя: 3–32 символа, латиница, цифры и «_», начинается с буквы",
+        )
+    return username.lower()
+
+
+def _resolve_identifier(raw: str | None) -> tuple[str, str]:
     """Определяет, является ли входной идентификатор email или номером телефона.
     Возвращает кортеж: (нормализованное_значение, 'email' | 'phone')
     """
-    if not raw:
+    if not raw or not raw.strip():
         raise HTTPException(status_code=400, detail="Укажите номер телефона или адрес электронной почты")
     val = raw.strip()
     if "@" in val:
-        if not EMAIL_REGEX.match(val):
-            raise HTTPException(status_code=400, detail="Неверный формат адреса электронной почты")
-        return val.lower(), "email"
-    else:
-        return _normalize_phone(val), "phone"
+        return _normalize_email(val), "email"
+    return _normalize_phone(val), "phone"
 
 
 def _generate_otp() -> str:
@@ -61,69 +112,77 @@ def _generate_otp() -> str:
     return "".join(secrets.choice(string.digits) for _ in range(6))
 
 
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-import asyncio
+def _log_code_for_dev(channel: str, target: str, code: str) -> None:
+    # Код пишется в лог ТОЛЬКО в режиме разработки: в продакшене логи
+    # читают многие, и код из лога позволил бы войти в чужой аккаунт.
+    if settings.DEBUG:
+        logger.warning("[DEV] Проверочный код для %s %s: %s", channel, target, code)
 
 
-import httpx
+# ─── Доставка кодов ──────────────────────────────────────────────────────────
+
+def sms_delivery_configured() -> bool:
+    return bool(
+        settings.TELEGRAM_BOT_TOKEN
+        or settings.SMSRU_API_KEY
+        or (settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN)
+    )
 
 
-async def _send_sms(phone: str, code: str):
-    """Отправить проверочный код: Telegram-бот -> SMS.RU -> Twilio."""
+async def _send_sms(phone: str, code: str) -> bool:
+    """Отправить проверочный код: Telegram-бот -> SMS.RU -> Twilio. True, если доставлено."""
     # 1. Приоритет: Бесплатная доставка через официального Telegram-бота
     if settings.TELEGRAM_BOT_TOKEN:
-        from app.services.tg_bot_service import send_telegram_otp
-        sent_tg = await send_telegram_otp(phone, code)
-        if sent_tg:
-            return
+        if await send_telegram_otp(phone, code):
+            return True
 
     # 2. SMS.RU
     if settings.SMSRU_API_KEY:
         try:
             clean_phone = re.sub(r"[^\d]", "", phone)
-            msg_text = f"Ваш проверочный код в Messenger: {code}"
-            url = "https://sms.ru/sms/send"
             params = {
                 "api_id": settings.SMSRU_API_KEY,
                 "to": clean_phone,
-                "msg": msg_text,
+                "msg": f"Ваш проверочный код в Messenger: {code}",
                 "json": 1,
             }
             async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.get(url, params=params)
+                res = await client.get("https://sms.ru/sms/send", params=params)
                 data = res.json()
-                if data.get("status") == "OK" and data.get("status_code") == 100:
-                    print(f"[AUTH SMS] ✅ Реальное SMS через SMS.RU успешно отправлено на {phone}!")
-                    return
-                else:
-                    print(f"[AUTH SMS ERROR] ❌ SMS.RU ошибка ответа: {data}")
-        except Exception as e:
-            print(f"[AUTH SMS ERROR] ❌ Ошибка запроса к SMS.RU: {e}")
+            if data.get("status") == "OK" and data.get("status_code") == 100:
+                logger.info("SMS через SMS.RU отправлено")
+                return True
+            logger.error("SMS.RU вернул ошибку: status=%s code=%s", data.get("status"), data.get("status_code"))
+        except Exception:
+            logger.exception("Ошибка запроса к SMS.RU")
 
     # 3. Twilio (резерв)
     if settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN:
         try:
             from twilio.rest import Client
-            client = Client(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN)
-            client.messages.create(
-                body=f"Ваш проверочный код в Messenger: {code}",
-                from_=settings.TWILIO_PHONE_NUMBER,
-                to=phone,
-            )
-            print(f"[AUTH SMS] ✅ Реальное SMS через Twilio успешно отправлено на {phone}!")
-            return
-        except Exception as e:
-            print(f"[AUTH SMS ERROR] ❌ Ошибка отправки SMS через Twilio: {e}")
 
-    print(f"[AUTH SMS] ℹ️ Проверочный код: {code}. Для получения в Telegram запустите бота, либо настройте SMSRU_API_KEY в .env")
+            def _send() -> None:
+                Client(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN).messages.create(
+                    body=f"Ваш проверочный код в Messenger: {code}",
+                    from_=settings.TWILIO_PHONE_NUMBER,
+                    to=phone,
+                )
+
+            await asyncio.to_thread(_send)
+            logger.info("SMS через Twilio отправлено")
+            return True
+        except Exception:
+            logger.exception("Ошибка отправки SMS через Twilio")
+
+    _log_code_for_dev("phone", phone, code)
+    return False
 
 
-def _send_email_smtp_sync(to_email: str, code: str):
+def _send_email_smtp_sync(to_email: str, code: str) -> bool:
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD:
-        print(f"[AUTH EMAIL] ⚠️ SMTP не настроен в .env. Для реальной отправки на почту укажите SMTP_USER и SMTP_PASSWORD. Проверочный код: {code}")
-        return
+        logger.warning("SMTP не настроен (SMTP_USER / SMTP_PASSWORD) — письмо с кодом не отправлено")
+        _log_code_for_dev("email", to_email, code)
+        return False
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = f"{code} — Ваш проверочный код Messenger"
@@ -151,19 +210,65 @@ def _send_email_smtp_sync(to_email: str, code: str):
                 server.starttls()
             server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
             server.send_message(msg)
-        print(f"[AUTH EMAIL] ✅ Реальное письмо с кодом успешно доставлено на {to_email}!")
-    except Exception as e:
-        print(f"[AUTH EMAIL ERROR] ❌ Ошибка отправки письма через SMTP ({settings.SMTP_HOST}): {e}")
+        logger.info("Письмо с кодом отправлено")
+        return True
+    except Exception:
+        logger.exception("Ошибка отправки письма через SMTP (%s)", settings.SMTP_HOST)
+        _log_code_for_dev("email", to_email, code)
+        return False
 
 
-async def _send_email(email: str, code: str):
+async def _send_email(email: str, code: str) -> bool:
     """Отправить код на Email через SMTP."""
-    await asyncio.to_thread(_send_email_smtp_sync, email, code)
+    return await asyncio.to_thread(_send_email_smtp_sync, email, code)
 
+
+# ─── OTP: хранение и проверка ────────────────────────────────────────────────
+
+async def _store_otp(key: str, code: str) -> None:
+    redis = await get_redis()
+    await redis.setex(f"otp:{key}", OTP_TTL_SECONDS, code)
+    # Новый код — новый счётчик попыток
+    await redis.delete(f"otp_attempts:{key}")
+
+
+async def _check_otp(key: str, code: str) -> None:
+    """
+    Проверить код. Неверная попытка не сжигает код (можно исправить опечатку),
+    но после OTP_MAX_ATTEMPTS ошибок код удаляется и нужен новый.
+    Верный код одноразовый.
+    """
+    redis = await get_redis()
+    attempts_key = f"otp_attempts:{key}"
+
+    attempts = int(await redis.get(attempts_key) or 0)
+    if attempts >= OTP_MAX_ATTEMPTS:
+        await redis.delete(f"otp:{key}")
+        raise HTTPException(status_code=429, detail="Слишком много попыток. Запросите новый код.")
+
+    stored_code = await redis.get(f"otp:{key}")
+    candidate = (code or "").strip()
+    if not stored_code or not hmac.compare_digest(stored_code.encode(), candidate.encode()):
+        attempts = await redis.incr(attempts_key)
+        if attempts == 1:
+            await redis.expire(attempts_key, OTP_ATTEMPTS_WINDOW)
+        if attempts >= OTP_MAX_ATTEMPTS:
+            await redis.delete(f"otp:{key}")
+            raise HTTPException(status_code=429, detail="Слишком много попыток. Запросите новый код.")
+        raise HTTPException(status_code=400, detail="Неверный или устаревший проверочный код")
+
+    # GETDEL: если два запроса пришли одновременно, код примет только один
+    if await redis.getdel(f"otp:{key}") is None:
+        raise HTTPException(status_code=400, detail="Неверный или устаревший проверочный код")
+    await redis.delete(attempts_key)
+
+
+# ─── Токены ──────────────────────────────────────────────────────────────────
 
 async def _issue_tokens_for_user(user_id: str) -> TokenResponse:
-    access_token = create_access_token({"sub": str(user_id)})
-    refresh_token = create_refresh_token({"sub": str(user_id)})
+    ver = await get_token_version(str(user_id))
+    access_token = create_access_token({"sub": str(user_id), "ver": ver})
+    refresh_token = create_refresh_token({"sub": str(user_id), "ver": ver})
 
     redis = await get_redis()
     await redis.setex(
@@ -185,7 +290,20 @@ def _mask_email(email: str) -> str:
     return f"{masked_user}@{domain}"
 
 
-async def send_code(request: SendCodeRequest, db: AsyncSession):
+def _mask_phone(phone: str) -> str:
+    if len(phone) <= 5:
+        return phone
+    return phone[:3] + "*" * (len(phone) - 5) + phone[-2:]
+
+
+async def _limit_send_code(target: str, ip: str) -> None:
+    await rate_limit.hit(f"send_code:ip:{ip}", *SEND_CODE_PER_IP)
+    await rate_limit.hit(f"send_code:target:{target}", *SEND_CODE_PER_TARGET)
+
+
+# ─── Отправка кода ───────────────────────────────────────────────────────────
+
+async def send_code(request: SendCodeRequest, db: AsyncSession, ip: str = "unknown"):
     purpose = request.purpose or "login"
     raw_val = request.identifier or request.email or request.phone
     identifier, channel = _resolve_identifier(raw_val)
@@ -211,35 +329,32 @@ async def send_code(request: SendCodeRequest, db: AsyncSession):
                 detail="Укажите корректный номер телефона (например: +79991234567).",
             )
 
-        # Проверяем уникальность email
-        email_res = await db.execute(select(User).where(User.email == identifier))
+        email_res = await db.execute(select(User.id).where(User.email == identifier))
         if email_res.scalar_one_or_none():
             raise HTTPException(
                 status_code=400,
                 detail="Аккаунт с такой почтой уже существует. Пожалуйста, выполните вход.",
             )
 
-        # Проверяем уникальность телефона
-        phone_res = await db.execute(select(User).where(User.phone == clean_reg_phone))
+        phone_res = await db.execute(select(User.id).where(User.phone == clean_reg_phone))
         if phone_res.scalar_one_or_none():
             raise HTTPException(
                 status_code=400,
                 detail="Аккаунт с таким номером телефона уже существует. Пожалуйста, выполните вход.",
             )
 
-        code = _generate_otp()
-        redis = await get_redis()
-        await redis.setex(f"otp:{identifier}", OTP_TTL_SECONDS, code)
+        await _limit_send_code(identifier, ip)
 
-        # Сохраняем временные данные для создания аккаунта при верификации
-        import json
-        reg_payload = {
-            "phone": clean_reg_phone,
-            "display_name": request.display_name or identifier.split("@")[0],
-        }
+        code = _generate_otp()
+        await _store_otp(identifier, code)
+
+        # Данные регистрации фиксируются здесь, на шаге отправки кода,
+        # и при верификации берутся только отсюда.
+        display_name = (request.display_name or "").strip() or identifier.split("@")[0]
+        reg_payload = {"phone": clean_reg_phone, "display_name": display_name[:64]}
+        redis = await get_redis()
         await redis.setex(f"reg_data:{identifier}", OTP_TTL_SECONDS + 300, json.dumps(reg_payload))
 
-        # Отправляем реальный код на почту
         await _send_email(identifier, code)
 
         return {
@@ -250,113 +365,124 @@ async def send_code(request: SendCodeRequest, db: AsyncSession):
             "display_name": request.display_name,
         }
 
-    else:
-        # ─── ВХОД: ПО ТЕЛЕФОНУ ИЛИ ПОЧТЕ, НО КОД ВСЕГДА НА ПОЧТУ ───
-        if channel == "email":
-            result = await db.execute(select(User).where(User.email == identifier))
-            user = result.scalar_one_or_none()
-            if not user:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Пользователь с такой почтой не найден. Пожалуйста, зарегистрируйтесь.",
-                )
-            target_email = user.email
-            lookup_key = identifier
-        else:
-            # Вход по номеру телефона: находим пользователя и отправляем код на его привязанную почту
-            result = await db.execute(select(User).where(User.phone == identifier))
-            user = result.scalar_one_or_none()
-            if not user:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Пользователь с таким номером телефона не найден. Пожалуйста, зарегистрируйтесь.",
-                )
-            if not user.email:
-                # Пользователь регистрировался ранее по номеру без почты!
-                provided_email = request.link_email or request.email
-                if not provided_email:
-                    # Сообщаем фронтенду и пользователю, что нужно добавить почту
-                    return {
-                        "status": "needs_email",
-                        "needs_email": True,
-                        "identifier": identifier,
-                        "detail": "Вы ранее регистрировались по номеру телефона. Сейчас подтверждение работает через почту — пожалуйста, укажите адрес вашей электронной почты для получения кода и привязки к аккаунту.",
-                        "display_name": user.display_name,
-                    }
-
-                clean_link_email, link_ch = _resolve_identifier(provided_email)
-                if link_ch != "email":
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Укажите корректный адрес электронной почты (например: user@gmail.com).",
-                    )
-                # Проверяем, не занята ли эта почта другим аккаунтом
-                dup_email_res = await db.execute(
-                    select(User).where(User.email == clean_link_email, User.id != user.id)
-                )
-                if dup_email_res.scalar_one_or_none():
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Этот адрес электронной почты уже используется другим аккаунтом. Пожалуйста, укажите другую почту.",
-                    )
-
-                target_email = clean_link_email
-                lookup_key = identifier
-                is_linking = True
-            else:
-                target_email = user.email
-                lookup_key = identifier
-                is_linking = False
-
+    # ─── ВХОД: ПО ТЕЛЕФОНУ ИЛИ ПОЧТЕ ───
+    if channel == "email":
+        result = await db.execute(select(User).where(User.email == identifier))
+        user = result.scalar_one_or_none()
+        if not user:
+            raise HTTPException(
+                status_code=404,
+                detail="Пользователь с такой почтой не найден. Пожалуйста, зарегистрируйтесь.",
+            )
+        await _limit_send_code(identifier, ip)
         code = _generate_otp()
-        redis = await get_redis()
-        # Сохраняем код для ключа, по которому входили (телефон или почта)
-        await redis.setex(f"otp:{lookup_key}", OTP_TTL_SECONDS, code)
-        if target_email != lookup_key:
-            await redis.setex(f"otp:{target_email}", OTP_TTL_SECONDS, code)
-
-        if not user.email and is_linking:
-            # Запоминаем почту для привязки к аккаунту после верификации
-            await redis.setex(f"pending_email:{lookup_key}", OTP_TTL_SECONDS + 600, target_email)
-
-        # Всегда отправляем код на почту пользователя
-        await _send_email(target_email, code)
-
-        masked = _mask_email(target_email)
+        await _store_otp(identifier, code)
+        await _send_email(identifier, code)
         return {
             "status": "code_sent",
-            "detail": f"Код подтверждения отправлен на почту {masked}. После ввода кода почта будет привязана к аккаунту." if (not user.email and is_linking) else f"Код подтверждения отправлен на привязанную почту {masked}",
-            "identifier": lookup_key,
+            "detail": f"Код подтверждения отправлен на почту {_mask_email(identifier)}",
+            "identifier": identifier,
             "channel": "email",
-            "target_email": masked,
-            "full_email": target_email if (not user.email and is_linking) else None,
+            "target_email": _mask_email(identifier),
+            "full_email": None,
             "is_new": False,
             "display_name": user.display_name,
             "needs_email": False,
         }
 
+    result = await db.execute(select(User).where(User.phone == identifier))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="Пользователь с таким номером телефона не найден. Пожалуйста, зарегистрируйтесь.",
+        )
 
-async def verify_code(request: VerifyCodeRequest, db: AsyncSession) -> TokenResponse:
+    if user.email:
+        # Код уходит на привязанную почту — владение почтой подтверждает вход
+        await _limit_send_code(identifier, ip)
+        code = _generate_otp()
+        await _store_otp(identifier, code)
+        await _send_email(user.email, code)
+        masked = _mask_email(user.email)
+        return {
+            "status": "code_sent",
+            "detail": f"Код подтверждения отправлен на привязанную почту {masked}",
+            "identifier": identifier,
+            "channel": "email",
+            "target_email": masked,
+            "full_email": None,
+            "is_new": False,
+            "display_name": user.display_name,
+            "needs_email": False,
+        }
+
+    # ─── Старый аккаунт без почты: привязка почты ───
+    # ВАЖНО: код нельзя отправлять на почту, которую указал сам запрашивающий, —
+    # иначе любой, кто знает чужой номер, получил бы код и вошёл в чужой аккаунт.
+    # Владение аккаунтом подтверждается кодом на сам номер телефона.
+    provided_email = request.link_email or request.email
+    if provided_email and "@" not in provided_email:
+        provided_email = None
+    if not provided_email:
+        return {
+            "status": "needs_email",
+            "needs_email": True,
+            "identifier": identifier,
+            "detail": "Вы ранее регистрировались по номеру телефона. Укажите адрес электронной почты — "
+                      "после подтверждения кодом из SMS она будет привязана к аккаунту.",
+            "display_name": user.display_name,
+        }
+
+    link_email = _normalize_email(provided_email)
+    dup_email_res = await db.execute(
+        select(User.id).where(User.email == link_email, User.id != user.id)
+    )
+    if dup_email_res.scalar_one_or_none():
+        raise HTTPException(
+            status_code=400,
+            detail="Этот адрес электронной почты уже используется другим аккаунтом. Пожалуйста, укажите другую почту.",
+        )
+
+    if not sms_delivery_configured() and not settings.DEBUG:
+        raise HTTPException(
+            status_code=503,
+            detail="Подтверждение по SMS сейчас недоступно. Войдите по логину и паролю, "
+                   "если он задан, или обратитесь в поддержку.",
+        )
+
+    await _limit_send_code(identifier, ip)
+    code = _generate_otp()
+    await _store_otp(identifier, code)
+    redis = await get_redis()
+    await redis.setex(f"pending_email:{identifier}", OTP_TTL_SECONDS + 300, link_email)
+    await _send_sms(identifier, code)
+
+    return {
+        "status": "code_sent",
+        "detail": f"Код подтверждения отправлен по SMS на номер {_mask_phone(identifier)}. "
+                  f"После ввода кода почта {_mask_email(link_email)} будет привязана к аккаунту.",
+        "identifier": identifier,
+        "channel": "phone",
+        "target_email": _mask_email(link_email),
+        "full_email": None,
+        "is_new": False,
+        "display_name": user.display_name,
+        "needs_email": False,
+    }
+
+
+# ─── Проверка кода ───────────────────────────────────────────────────────────
+
+async def verify_code(request: VerifyCodeRequest, db: AsyncSession, ip: str = "unknown") -> TokenResponse:
+    await rate_limit.hit(f"verify:ip:{ip}", *VERIFY_PER_IP)
+
     raw_val = request.identifier or request.email or request.phone
     identifier, channel = _resolve_identifier(raw_val)
 
+    await _check_otp(identifier, request.code)
+
     redis = await get_redis()
-
-    # GETDEL: забираем и удаляем код одним шагом
-    stored_code = await redis.getdel(f"otp:{identifier}")
-    if not stored_code or stored_code != request.code:
-        attempts = await redis.incr(f"otp_attempts:{identifier}")
-        if attempts == 1:
-            await redis.expire(f"otp_attempts:{identifier}", 600)
-        if attempts > 5:
-            raise HTTPException(
-                status_code=429, detail="Слишком много попыток. Запросите новый код."
-            )
-        raise HTTPException(status_code=400, detail="Неверный или устаревший проверочный код")
-
-    await redis.delete(f"otp_attempts:{identifier}")
-
-    # Найти пользователя
     if channel == "email":
         result = await db.execute(select(User).where(User.email == identifier))
     else:
@@ -364,75 +490,92 @@ async def verify_code(request: VerifyCodeRequest, db: AsyncSession) -> TokenResp
     user = result.scalar_one_or_none()
 
     if user:
-        # Проверяем, привязывается ли почта для существующего пользователя
+        # Привязка почты к старому аккаунту: только почта, сохранённая на шаге
+        # send-code (код при этом подтвердил владение номером телефона).
         pending_email = await redis.getdel(f"pending_email:{identifier}")
-        link_email = request.link_email or pending_email
-        if link_email and not user.email:
-            clean_link, l_ch = _resolve_identifier(link_email)
-            if l_ch == "email":
-                dup_check = await db.execute(
-                    select(User).where(User.email == clean_link, User.id != user.id)
-                )
-                if not dup_check.scalar_one_or_none():
-                    user.email = clean_link
+        if pending_email and not user.email and channel == "phone":
+            dup_check = await db.execute(
+                select(User.id).where(User.email == pending_email, User.id != user.id)
+            )
+            if not dup_check.scalar_one_or_none():
+                user.email = pending_email
+                try:
                     await db.commit()
-                    await db.refresh(user)
+                except IntegrityError:
+                    await db.rollback()
+        return await _issue_tokens_for_user(str(user.id))
 
-    if not user:
-        # Регистрация нового пользователя
-        import json
-        reg_data_raw = await redis.getdel(f"reg_data:{identifier}")
-        reg_data = json.loads(reg_data_raw) if reg_data_raw else {}
+    # ─── Регистрация нового пользователя ───
+    # Создать аккаунт можно только после send-code с purpose=register.
+    reg_data_raw = await redis.getdel(f"reg_data:{identifier}")
+    if channel != "email" or not reg_data_raw:
+        raise HTTPException(status_code=400, detail="Сессия регистрации истекла. Запросите код заново.")
+    reg_data = json.loads(reg_data_raw)
 
-        phone_to_save = request.reg_phone or reg_data.get("phone") or (identifier if channel == "phone" else None)
-        email_to_save = identifier if channel == "email" else None
-        display_name_to_save = request.display_name or reg_data.get("display_name") or (email_to_save.split("@")[0] if email_to_save else "User")
+    phone_to_save = reg_data.get("phone")
+    display_name = (request.display_name or "").strip() or reg_data.get("display_name") or identifier.split("@")[0]
 
-        # Проверяем уникальность username при создании
-        chosen_username = None
-        if request.username:
-            u_clean = request.username.strip().lstrip("@")
-            u_res = await db.execute(select(User).where(User.username == u_clean))
-            if u_res.scalar_one_or_none():
-                raise HTTPException(status_code=400, detail="Это имя пользователя уже занято")
-            chosen_username = u_clean
+    chosen_username = None
+    if request.username and request.username.strip():
+        chosen_username = normalize_username(request.username)
+        u_res = await db.execute(select(User.id).where(func.lower(User.username) == chosen_username))
+        if u_res.scalar_one_or_none():
+            raise HTTPException(status_code=400, detail="Это имя пользователя уже занято")
 
-        user = User(
-            phone=phone_to_save,
-            email=email_to_save,
-            username=chosen_username,
-            display_name=display_name_to_save,
-        )
-        db.add(user)
+    if phone_to_save:
+        p_res = await db.execute(select(User.id).where(User.phone == phone_to_save))
+        if p_res.scalar_one_or_none():
+            raise HTTPException(status_code=400, detail="Аккаунт с таким номером телефона уже существует")
+
+    user = User(
+        phone=phone_to_save,
+        email=identifier,
+        username=chosen_username,
+        display_name=display_name[:64],
+    )
+    db.add(user)
+    try:
         await db.commit()
-        await db.refresh(user)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="Аккаунт с такими данными уже существует")
+    await db.refresh(user)
 
     return await _issue_tokens_for_user(str(user.id))
 
 
-async def login_with_password(request: LoginPasswordRequest, db: AsyncSession) -> TokenResponse:
-    login_val = request.login.strip()
-    
-    possible_phone = None
+# ─── Вход и регистрация по паролю ────────────────────────────────────────────
+
+async def _find_user_by_login(login_val: str, db: AsyncSession) -> User | None:
+    """Найти пользователя по почте, телефону или username — строго по одному полю."""
+    if "@" in login_val and EMAIL_REGEX.match(login_val.lower()):
+        result = await db.execute(select(User).where(User.email == login_val.lower()))
+        return result.scalar_one_or_none()
+
     try:
         parsed = phonenumbers.parse(login_val, None)
         if phonenumbers.is_valid_number(parsed):
-            possible_phone = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+            phone = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+            result = await db.execute(select(User).where(User.phone == phone))
+            return result.scalar_one_or_none()
     except Exception:
         pass
 
-    query = select(User).where(
-        or_(
-            User.username == login_val.lstrip("@"),
-            User.email == login_val.lower(),
-            User.phone == login_val,
-            *([User.phone == possible_phone] if possible_phone else [])
-        )
-    )
-    result = await db.execute(query)
-    user = result.scalar_one_or_none()
+    username = login_val.lstrip("@").lower()
+    result = await db.execute(select(User).where(func.lower(User.username) == username).limit(1))
+    return result.scalar_one_or_none()
+
+
+async def login_with_password(request: LoginPasswordRequest, db: AsyncSession, ip: str = "unknown") -> TokenResponse:
+    login_val = request.login.strip()
+
+    await rate_limit.hit(f"login:ip:{ip}", *LOGIN_PER_IP)
+    await rate_limit.hit(f"login:account:{login_val.lower()}", *LOGIN_PER_ACCOUNT)
+
+    user = await _find_user_by_login(login_val, db)
 
     if not user or not user.password_hash:
+        verify_password(request.password, _DUMMY_PASSWORD_HASH)
         raise HTTPException(status_code=400, detail="Неверный логин или пароль")
 
     if not verify_password(request.password, user.password_hash):
@@ -441,39 +584,42 @@ async def login_with_password(request: LoginPasswordRequest, db: AsyncSession) -
     return await _issue_tokens_for_user(str(user.id))
 
 
-async def register_with_password(request: RegisterPasswordRequest, db: AsyncSession) -> TokenResponse:
-    username = request.username.strip().lstrip("@")
-    
-    res = await db.execute(select(User).where(User.username == username))
+async def register_with_password(request: RegisterPasswordRequest, db: AsyncSession, ip: str = "unknown") -> TokenResponse:
+    await rate_limit.hit(f"register:ip:{ip}", *REGISTER_PER_IP)
+
+    username = normalize_username(request.username)
+    display_name = request.display_name.strip()
+    if not display_name:
+        raise HTTPException(status_code=400, detail="Укажите имя")
+    if len(request.password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400, detail=f"Пароль должен быть не короче {MIN_PASSWORD_LENGTH} символов")
+
+    res = await db.execute(select(User.id).where(func.lower(User.username) == username))
     if res.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Это имя пользователя уже занято")
 
-    email = request.email.strip().lower() if request.email else None
-    if email:
-        res = await db.execute(select(User).where(User.email == email))
-        if res.scalar_one_or_none():
-            raise HTTPException(status_code=400, detail="Этот email уже зарегистрирован")
-
-    phone = None
-    if request.phone:
-        phone = _normalize_phone(request.phone)
-        res = await db.execute(select(User).where(User.phone == phone))
-        if res.scalar_one_or_none():
-            raise HTTPException(status_code=400, detail="Этот номер телефона уже зарегистрирован")
-
+    # Почта и телефон при регистрации по паролю не подтверждаются, поэтому
+    # не сохраняем их: иначе можно было бы «занять» чужую почту или номер,
+    # а вход по коду для них уходил бы владельцу этого аккаунта.
+    # Почту можно привязать позже с подтверждением: /users/me/email/*.
     user = User(
         username=username,
-        display_name=request.display_name.strip(),
+        display_name=display_name[:64],
         password_hash=hash_password(request.password),
-        email=email,
-        phone=phone,
     )
     db.add(user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="Это имя пользователя уже занято")
     await db.refresh(user)
 
     return await _issue_tokens_for_user(str(user.id))
 
+
+# ─── Демо-вход ───────────────────────────────────────────────────────────────
+# Намеренно открыт: позволяет показать приложение без регистрации.
 
 DEMO_USERS = {
     "alex": {
@@ -497,20 +643,19 @@ DEMO_USERS = {
 }
 
 
-async def demo_login(user_type: str, db: AsyncSession) -> TokenResponse:
+async def demo_login(user_type: str, db: AsyncSession, ip: str = "unknown") -> TokenResponse:
+    await rate_limit.hit(f"demo:ip:{ip}", *DEMO_PER_IP)
+
     demo_info = DEMO_USERS.get(user_type.lower())
     if not demo_info:
-        raise HTTPException(status_code=400, detail=f"Неизвестный демо-пользователь: {user_type}")
+        raise HTTPException(status_code=400, detail="Неизвестный демо-пользователь")
 
-    result = await db.execute(
-        select(User).where(
-            or_(
-                User.username == demo_info["username"],
-                User.phone == demo_info["phone"],
-            )
-        )
-    )
+    result = await db.execute(select(User).where(User.username == demo_info["username"]))
     user = result.scalar_one_or_none()
+
+    if not user:
+        result = await db.execute(select(User).where(User.phone == demo_info["phone"]))
+        user = result.scalar_one_or_none()
 
     if not user:
         user = User(
@@ -520,17 +665,26 @@ async def demo_login(user_type: str, db: AsyncSession) -> TokenResponse:
             bio=demo_info["bio"],
         )
         db.add(user)
-        await db.commit()
-        await db.refresh(user)
-    else:
-        if not user.display_name:
-            user.display_name = demo_info["display_name"]
+        try:
             await db.commit()
+        except IntegrityError:
+            # Параллельный запрос уже создал пользователя
+            await db.rollback()
+            result = await db.execute(select(User).where(User.username == demo_info["username"]))
+            user = result.scalar_one()
+        await db.refresh(user)
+    elif not user.display_name:
+        user.display_name = demo_info["display_name"]
+        await db.commit()
 
     return await _issue_tokens_for_user(str(user.id))
 
 
-async def refresh_tokens(refresh_token: str) -> TokenResponse:
+# ─── Сессии ──────────────────────────────────────────────────────────────────
+
+async def refresh_tokens(refresh_token: str, ip: str = "unknown") -> TokenResponse:
+    await rate_limit.hit(f"refresh:ip:{ip}", *REFRESH_PER_IP)
+
     payload = verify_token(refresh_token, token_type="refresh")
     if not payload:
         raise HTTPException(status_code=401, detail="Токен недействителен")
@@ -539,21 +693,77 @@ async def refresh_tokens(refresh_token: str) -> TokenResponse:
     redis = await get_redis()
     stored = await redis.get(f"refresh:{user_id}")
 
-    if stored != refresh_token:
+    if not stored or not hmac.compare_digest(stored.encode(), refresh_token.encode()):
         raise HTTPException(status_code=401, detail="Токен отозван")
 
-    new_access = create_access_token({"sub": user_id})
-    new_refresh = create_refresh_token({"sub": user_id})
-
-    await redis.setex(
-        f"refresh:{user_id}",
-        settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
-        new_refresh,
-    )
-
-    return TokenResponse(access_token=new_access, refresh_token=new_refresh)
+    return await _issue_tokens_for_user(str(user_id))
 
 
 async def logout_user(user_id: str):
     redis = await get_redis()
     await redis.delete(f"refresh:{user_id}")
+    # Инвалидирует и все выданные access-токены (включая открытые WebSocket)
+    await bump_token_version(str(user_id))
+
+
+async def issue_ws_ticket(user_id: str) -> WsTicketResponse:
+    """
+    Одноразовый короткоживущий билет для подключения к WebSocket.
+    Позволяет не передавать долгоживущий access-токен в URL (он попадает в логи прокси).
+    """
+    ticket = secrets.token_urlsafe(32)
+    ver = await get_token_version(str(user_id))
+    redis = await get_redis()
+    await redis.setex(
+        f"ws_ticket:{ticket}",
+        WS_TICKET_TTL_SECONDS,
+        json.dumps({"sub": str(user_id), "ver": ver}),
+    )
+    return WsTicketResponse(ticket=ticket, expires_in=WS_TICKET_TTL_SECONDS)
+
+
+async def redeem_ws_ticket(ticket: str) -> dict | None:
+    redis = await get_redis()
+    raw = await redis.getdel(f"ws_ticket:{ticket}")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+# ─── Смена / привязка почты для авторизованного пользователя ────────────────
+
+async def send_email_change_code(user: User, new_email: str, db: AsyncSession, ip: str = "unknown") -> dict:
+    email = _normalize_email(new_email)
+    if user.email == email:
+        raise HTTPException(status_code=400, detail="Эта почта уже привязана к аккаунту")
+
+    dup = await db.execute(select(User.id).where(User.email == email, User.id != user.id))
+    if dup.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Этот email уже используется другим пользователем")
+
+    await _limit_send_code(email, ip)
+    code = _generate_otp()
+    await _store_otp(f"email_change:{user.id}:{email}", code)
+    await _send_email(email, code)
+    return {"detail": f"Код подтверждения отправлен на {_mask_email(email)}", "email": email}
+
+
+async def confirm_email_change(user: User, new_email: str, code: str, db: AsyncSession) -> User:
+    email = _normalize_email(new_email)
+    await _check_otp(f"email_change:{user.id}:{email}", code)
+
+    dup = await db.execute(select(User.id).where(User.email == email, User.id != user.id))
+    if dup.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Этот email уже используется другим пользователем")
+
+    user.email = email
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="Этот email уже используется другим пользователем")
+    await db.refresh(user)
+    return user

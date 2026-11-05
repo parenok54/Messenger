@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useAuthStore, useLanguageStore } from '@/store/useStore';
 import { usersApi } from '@/lib/api';
 import { LanguageSelector } from '@/components/LanguageSelector';
@@ -34,9 +34,69 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
     pushNotifications.getPermission()
   );
 
+  // Подтверждение новой почты кодом
+  const [emailCodeSentTo, setEmailCodeSentTo] = useState<string | null>(null);
+  const [emailCode, setEmailCode] = useState('');
+  const [emailBusy, setEmailBusy] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Модалка смонтирована всё время, поэтому поля заполняем при каждом открытии:
+  // иначе они оставались пустыми, если профиль загрузился после монтирования
+  useEffect(() => {
+    if (!isOpen || !user) return;
+    setDisplayName(user.display_name || '');
+    setUsername(user.username || '');
+    setBio(user.bio || '');
+    setEmail(user.email || '');
+    setEmailCodeSentTo(null);
+    setEmailCode('');
+    // Только при открытии: правки пользователя в полях не перетираем
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
   if (!isOpen || !user) return null;
+
+  const emailChanged = email.trim().toLowerCase() !== (user.email || '').toLowerCase();
+
+  const handleSendEmailCode = async () => {
+    const target = email.trim();
+    if (!target.includes('@') || target.length < 5) {
+      toast.error('Введите корректный адрес электронной почты');
+      return;
+    }
+    setEmailBusy(true);
+    try {
+      const res = await usersApi.sendEmailCode(target);
+      setEmailCodeSentTo(res.data?.email || target.toLowerCase());
+      setEmailCode('');
+      toast.success(res.data?.detail || 'Код отправлен на почту');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось отправить код');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleVerifyEmailCode = async () => {
+    if (!emailCodeSentTo || emailCode.trim().length < 6) {
+      toast.error('Введите 6-значный код из письма');
+      return;
+    }
+    setEmailBusy(true);
+    try {
+      const res = await usersApi.verifyEmailCode(emailCodeSentTo, emailCode.trim());
+      setUser(res.data);
+      setEmail(res.data.email || '');
+      setEmailCodeSentTo(null);
+      setEmailCode('');
+      toast.success('Почта подтверждена и привязана к аккаунту');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Неверный код');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,14 +107,18 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
 
     setLoading(true);
     try {
+      // Почта сохраняется отдельно — только после подтверждения кодом
       const res = await usersApi.updateMe({
         display_name: displayName.trim(),
         username: username.trim() || undefined,
-        bio: bio.trim() || undefined,
-        email: email.trim() || undefined,
+        bio: bio.trim(), // пустая строка очищает поле «О себе»
       });
       setUser(res.data);
-      toast.success('Профиль успешно обновлен!');
+      if (emailChanged) {
+        toast('Новая почта не сохранена: подтвердите её кодом', { icon: '✉️' });
+      } else {
+        toast.success('Профиль успешно обновлен!');
+      }
       onClose();
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Ошибка сохранения профиля');
@@ -157,6 +221,7 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               <input
                 type="text"
                 value={displayName}
+                maxLength={64}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Ваше имя"
                 className="w-full rounded-xl bg-[#242f3d] py-2.5 pl-9 pr-3 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#2AABEE]"
@@ -174,6 +239,7 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               <input
                 type="text"
                 value={username}
+                maxLength={32}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="username (без @)"
                 className="w-full rounded-xl bg-[#242f3d] py-2.5 pl-9 pr-3 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#2AABEE]"
@@ -192,6 +258,7 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               <FileText className="absolute left-3 top-3 text-gray-500" size={16} />
               <textarea
                 value={bio}
+                maxLength={255}
                 onChange={(e) => setBio(e.target.value)}
                 rows={3}
                 placeholder="Расскажите немного о себе..."
@@ -236,13 +303,63 @@ export function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
                 <input
                   type="email"
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  maxLength={128}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    setEmailCodeSentTo(null);
+                  }}
                   placeholder="your.email@gmail.com"
                   className={`w-full rounded-xl bg-[#242f3d] py-2.5 pl-9 pr-3 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#2AABEE] ${
                     !user.email ? 'border border-amber-500/40 ring-1 ring-amber-500/20' : ''
                   }`}
                 />
               </div>
+              {emailChanged && email.trim() && !emailCodeSentTo && (
+                <button
+                  type="button"
+                  onClick={handleSendEmailCode}
+                  disabled={emailBusy}
+                  className="mt-2 w-full rounded-xl bg-[#2AABEE]/15 py-2 text-xs font-semibold text-[#2AABEE] hover:bg-[#2AABEE]/25 transition disabled:opacity-60"
+                >
+                  {emailBusy ? 'Отправка...' : user.email ? 'Сменить почту — отправить код' : 'Привязать почту — отправить код'}
+                </button>
+              )}
+              {emailCodeSentTo && (
+                <div className="mt-2 space-y-2 rounded-xl border border-[#2AABEE]/30 bg-[#2AABEE]/5 p-3">
+                  <p className="text-[11px] text-gray-300">
+                    Код отправлен на <span className="font-semibold text-white">{emailCodeSentTo}</span>
+                  </p>
+                  <div className="flex space-x-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={emailCode}
+                      onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, ''))}
+                      placeholder="123456"
+                      aria-label="Код подтверждения почты"
+                      className="flex-1 rounded-lg bg-[#242f3d] px-3 py-2 text-center font-mono tracking-[0.4em] text-sm text-white placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-[#2AABEE]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleVerifyEmailCode}
+                      disabled={emailBusy || emailCode.length < 6}
+                      className="rounded-lg bg-[#2AABEE] px-3 text-xs font-semibold text-white hover:bg-[#229ed9] transition disabled:opacity-50"
+                    >
+                      Подтвердить
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSendEmailCode}
+                    disabled={emailBusy}
+                    className="text-[11px] text-gray-400 hover:text-white disabled:opacity-50"
+                  >
+                    Отправить код ещё раз
+                  </button>
+                </div>
+              )}
               {!user.email ? (
                 <p className="mt-1.5 text-[11px] text-amber-300/90 leading-tight">
                   ⚠️ К вашему аккаунту не привязана почта. Добавьте её, чтобы безопасно входить в систему.

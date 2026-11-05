@@ -19,4 +19,4 @@ async def init_redis():
 
 async def close_redis():
     if redis_client:
-        await redis_client.close()
+        await redis_client.aclose()

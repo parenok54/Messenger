@@ -1,29 +1,39 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, tuple_
 from sqlalchemy.orm import selectinload
 from fastapi import HTTPException
 
-from app.models.message import Message, MessageReaction
+from app.models.message import Message, MessageReaction, MessageType
 from app.models.chat import Chat, ChatMember, ChatType, MemberRole
 from app.models.user import User
-from app.schemas.message import MessageCreate, MessageUpdate, MessagePage, MessageOut
+from app.core.storage import delete_file
+from app.schemas.message import MessageCreate, MessageUpdate, MessagePage, MessageOut, ReactionOut
+from app.services.chat_service import can_delete_others_messages, can_post_messages, get_membership
+from app.services.events import broadcast_to_chat
 
 
-async def _check_access(chat_id: uuid.UUID, user_id: uuid.UUID, db: AsyncSession, is_send: bool = False):
-    result = await db.execute(
-        select(ChatMember, Chat).join(Chat, Chat.id == ChatMember.chat_id).where(
-            ChatMember.chat_id == chat_id, ChatMember.user_id == user_id
-        )
-    )
-    row = result.first()
+MAX_REACTIONS_PER_USER = 3
+MAX_DISTINCT_REACTIONS = 20
+
+
+async def _check_access(
+    chat_id: uuid.UUID, user_id: uuid.UUID, db: AsyncSession, is_send: bool = False
+) -> tuple[ChatMember, Chat]:
+    row = await get_membership(chat_id, user_id, db)
     if not row:
         raise HTTPException(403, "Нет доступа к чату")
-    
+
     member, chat = row
-    if is_send and chat.type == ChatType.channel and member.role == MemberRole.member:
-        raise HTTPException(403, "Только администраторы могут публиковать в канале")
+    if is_send and not can_post_messages(member, chat):
+        if chat.type == ChatType.channel:
+            raise HTTPException(403, "Только администраторы могут публиковать в канале")
+        raise HTTPException(403, "Вам запрещено отправлять сообщения в этот чат")
+    return member, chat
+
+
+check_access = _check_access
 
 
 async def validate_reply_to(
@@ -49,7 +59,7 @@ async def send_message(
         chat_id=chat_id,
         sender_id=sender.id,
         content=data.content,
-        type=data.type,
+        type=MessageType.text,
         reply_to_id=data.reply_to_id,
     )
     db.add(msg)
@@ -69,7 +79,6 @@ async def send_message(
     saved_msg = result.scalar_one()
 
     # Отправляем событие в WebSocket всем участникам чата
-    from app.ws.gateway import broadcast_to_chat
 
     msg_out = MessageOut.model_validate(saved_msg).model_dump(mode="json")
     await broadcast_to_chat(str(chat_id), {"type": "new_message", "message": msg_out}, db)
@@ -85,20 +94,27 @@ async def get_messages(
 
     query = (
         select(Message)
-        .where(Message.chat_id == chat_id, Message.is_deleted == False)
+        .where(Message.chat_id == chat_id, Message.is_deleted == False)  # noqa: E712
         .options(
             selectinload(Message.sender),
             selectinload(Message.reply_to).selectinload(Message.sender),
             selectinload(Message.reactions),
         )
-        .order_by(desc(Message.created_at))
+        # id — второй ключ сортировки: у сообщений, отправленных в одну
+        # и ту же микросекунду (пачка файлов), порядок стабилен
+        .order_by(desc(Message.created_at), desc(Message.id))
         .limit(limit + 1)
     )
 
     if before_id:
         before_msg = await db.get(Message, before_id)
-        if before_msg:
-            query = query.where(Message.created_at < before_msg.created_at)
+        if not before_msg or before_msg.chat_id != chat_id:
+            raise HTTPException(404, "Сообщение-курсор не найдено в этом чате")
+        # Курсор по паре (created_at, id): сравнение только по времени
+        # теряло сообщения с одинаковой меткой на границе страниц
+        query = query.where(
+            tuple_(Message.created_at, Message.id) < tuple_(before_msg.created_at, before_msg.id)
+        )
 
     result = await db.execute(query)
     messages = result.scalars().all()
@@ -123,6 +139,8 @@ async def edit_message(
         raise HTTPException(403, "Можно редактировать только свои сообщения")
     if msg.is_deleted:
         raise HTTPException(400, "Нельзя редактировать удалённое сообщение")
+    if msg.type == MessageType.system:
+        raise HTTPException(400, "Нельзя редактировать системное сообщение")
 
     msg.content = data.content
     msg.is_edited = True
@@ -145,12 +163,42 @@ async def delete_message(message_id: uuid.UUID, user: User, db: AsyncSession):
     msg = await db.get(Message, message_id)
     if not msg:
         raise HTTPException(404, "Сообщение не найдено")
-    if msg.sender_id != user.id:
-        raise HTTPException(403, "Можно удалять только свои сообщения")
+    if msg.is_deleted:
+        return
 
+    if msg.sender_id != user.id:
+        # Чужие сообщения могут удалять модераторы группы/канала
+        row = await get_membership(msg.chat_id, user.id, db)
+        if not row or not can_delete_others_messages(*row):
+            raise HTTPException(403, "Можно удалять только свои сообщения")
+
+    file_url = msg.file_url
     msg.is_deleted = True
     msg.content = None
+    # Удалённое сообщение не должно оставлять доступным вложение
+    msg.file_url = None
+    msg.file_name = None
+    msg.file_size = None
+
+    # Удалённое сообщение не может оставаться закреплённым
+    chat = await db.get(Chat, msg.chat_id)
+    was_pinned = chat is not None and chat.pinned_message_id == msg.id
+    if was_pinned:
+        chat.pinned_message_id = None
     await db.commit()
+
+    if was_pinned:
+        await broadcast_to_chat(
+            str(msg.chat_id),
+            {"type": "chat_pinned_message", "chat_id": str(msg.chat_id), "pinned_message_id": None, "pinned_message": None},
+            db,
+        )
+
+    if file_url:
+        try:
+            await delete_file(file_url)
+        except OSError:
+            pass
 
 
 async def toggle_reaction(
@@ -174,6 +222,21 @@ async def toggle_reaction(
     if existing:
         await db.delete(existing)
     else:
+        # Ограничиваем разнообразие реакций, иначе одно сообщение можно
+        # «засыпать» неограниченным числом строк в БД
+        user_count = await db.scalar(
+            select(func.count()).where(MessageReaction.message_id == message_id, MessageReaction.user_id == user_id)
+        )
+        if user_count >= MAX_REACTIONS_PER_USER:
+            raise HTTPException(400, f"Можно поставить не больше {MAX_REACTIONS_PER_USER} реакций на сообщение")
+        distinct_count = await db.scalar(
+            select(func.count(func.distinct(MessageReaction.emoji))).where(MessageReaction.message_id == message_id)
+        )
+        emoji_exists = await db.scalar(
+            select(func.count()).where(MessageReaction.message_id == message_id, MessageReaction.emoji == emoji)
+        )
+        if not emoji_exists and distinct_count >= MAX_DISTINCT_REACTIONS:
+            raise HTTPException(400, "На сообщении слишком много разных реакций")
         new_reaction = MessageReaction(
             message_id=message_id,
             user_id=user_id,
@@ -189,9 +252,6 @@ async def toggle_reaction(
         .order_by(MessageReaction.created_at)
     )
     reactions = list(res_all.scalars().all())
-
-    from app.ws.gateway import broadcast_to_chat
-    from app.schemas.message import ReactionOut
 
     reactions_out = [
         ReactionOut.model_validate(r).model_dump(mode="json") for r in reactions

@@ -1,32 +1,45 @@
 """
 WebSocket Gateway
 
+Подключение:  ws://host/ws?ticket=<билет из POST /api/v1/auth/ws-ticket>
+              (устаревший вариант: ?token=<access JWT>)
+Коды закрытия: 4001 — не авторизован / сессия отозвана, 4004 — пользователь не найден.
+
 Протокол:
   Клиент → Сервер:
     { "type": "send_message",   "chat_id": "...", "content": "...", "reply_to_id": null }
     { "type": "typing_start",   "chat_id": "..." }
     { "type": "typing_stop",    "chat_id": "..." }
     { "type": "read",           "chat_id": "...", "message_id": "..." }
+    { "type": "reaction",       "chat_id": "...", "message_id": "...", "emoji": "👍" }
+    { "type": "pin_message",    "chat_id": "...", "message_id": "..." | null }
     { "type": "call_offer",     "target_user_id": "...", "chat_id": "...", "offer": {...}, "is_video": bool }
     { "type": "call_answer",    "target_user_id": "...", "answer": {...} }
     { "type": "ice_candidate",  "target_user_id": "...", "candidate": {...} }
-    { "type": "call_end",       "target_user_id": "..." }
+    { "type": "call_end",       "target_user_id": "...", "reason": "..." }
+    { "type": "media_state",    "target_user_id": "...", "is_video_enabled": bool, "is_audio_enabled": bool, "is_screen_sharing": bool }
     { "type": "ping" }
 
   Сервер → Клиент:
-    { "type": "new_message",    "message": { ...MessageOut } }
-    { "type": "message_edited", "message": { ...MessageOut } }
-    { "type": "message_deleted","message_id": "...", "chat_id": "..." }
-    { "type": "typing",         "chat_id": "...", "user_id": "...", "action": "start"|"stop" }
-    { "type": "read_receipt",   "chat_id": "...", "message_id": "...", "user_id": "...", "read_at": "..." }
-    { "type": "member_added",   "chat_id": "...", "user_id": "...", "added_by": "..." }
-    { "type": "user_online",    "user_id": "...", "is_online": true|false }
-    { "type": "call_offer",     "from_user_id": "...", "from_user_name": "...", "offer": {...}, "is_video": bool, "chat_id": "..." }
-    { "type": "call_answer",    "from_user_id": "...", "answer": {...} }
-    { "type": "ice_candidate",  "from_user_id": "...", "candidate": {...} }
-    { "type": "call_end",       "from_user_id": "..." }
+    { "type": "new_message",         "message": { ...MessageOut } }
+    { "type": "message_edited",      "message": { ...MessageOut } }
+    { "type": "message_deleted",     "message_id": "...", "chat_id": "..." }
+    { "type": "message_reaction",    "chat_id": "...", "message_id": "...", "reactions": [...] }
+    { "type": "chat_pinned_message", "chat_id": "...", "pinned_message_id": "..." | null, "pinned_message": {...} | null }
+    { "type": "typing",              "chat_id": "...", "user_id": "...", "action": "start"|"stop" }
+    { "type": "read_receipt",        "chat_id": "...", "message_id": "...", "user_id": "...", "read_at": "..." }
+    { "type": "member_added",        "chat_id": "...", "user_id": "...", "added_by": "..." }   (в т.ч. при создании чата)
+    { "type": "member_removed",      "chat_id": "...", "user_id": "...", "removed_by": "..." } (получает и удалённый)
+    { "type": "member_role_changed", "chat_id": "...", "user_id": "...", "new_role": "..." }
+    { "type": "chat_roles_updated",  "chat_id": "..." }
+    { "type": "chat_updated",        "chat_id": "...", "title": "...", "description": "...", "avatar_url": "..." }
+    { "type": "chat_deleted",        "chat_id": "...", "deleted_by": "..." }
+    { "type": "user_online",         "user_id": "...", "is_online": bool, "last_seen": "..." | null }
+    { "type": "call_offer" | "call_answer" | "ice_candidate" | "call_end" | "media_state", "from_user_id": "...", "chat_id": "...", ... }
     { "type": "pong" }
-    { "type": "error",          "detail": "..." }
+    { "type": "error",               "detail": "..." }
+
+Ограничения: кадр до 64 КБ, до 200 кадров за 10 секунд на соединение.
 """
 
 import asyncio
@@ -35,19 +48,23 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import WebSocket, WebSocketDisconnect, Query
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.core.redis import get_redis
 from app.core.security import verify_token
+from app.core.sessions import is_token_current
 from app.core.database import AsyncSessionLocal
 from app.models.user import User
 from app.models.chat import Chat, ChatMember, ChatType, MemberRole
 from app.models.message import Message, MessageType
-from app.schemas.message import MessageOut
-from app.services import chat_service
+from app.schemas.message import MAX_EMOJI_LENGTH, MessageCreate, MessageOut
+from app.services import chat_service, message_service
+from app.services.auth_service import redeem_ws_ticket
+from app.services.events import broadcast_to_chat, publish_to_user, user_channel  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +88,7 @@ def _parse_uuid(value) -> uuid.UUID | None:
 async def redis_listener(user_id: str, ws: WebSocket):
     """Подписаться на Redis-канал пользователя и форвардить сообщения в WS."""
     redis = await get_redis()
-    channel = f"user:{user_id}"
+    channel = user_channel(user_id)
     pubsub = redis.pubsub()
     await pubsub.subscribe(channel)
     try:
@@ -99,30 +116,8 @@ async def redis_listener(user_id: str, ws: WebSocket):
             pass
 
 
-async def publish_to_user(user_id: str, payload: dict):
-    """Опубликовать событие в Redis-канал пользователя (работает между процессами)."""
-    try:
-        redis = await get_redis()
-        await redis.publish(f"user:{user_id}", json.dumps(payload))
-    except Exception:
-        # Без Redis события не доставляются, но соединение не должно падать
-        logger.exception("publish_to_user failed")
-
-
-# ---------- Broadcast helpers ----------
-
-async def broadcast_to_chat(chat_id: str, payload: dict, db: AsyncSession):
-    """Отправить событие всем участникам чата."""
-    chat_uuid = _parse_uuid(chat_id)
-    if not chat_uuid:
-        return
-
-    result = await db.execute(
-        select(ChatMember.user_id).where(ChatMember.chat_id == chat_uuid)
-    )
-    member_ids = [str(r) for r in result.scalars().all()]
-    for uid in member_ids:
-        await publish_to_user(uid, payload)
+# publish_to_user / broadcast_to_chat живут в app.services.events;
+# реэкспорт оставлен для обратной совместимости импортов.
 
 
 async def _get_membership(
@@ -167,57 +162,35 @@ async def notify_presence(
 
 # ---------- Message handling ----------
 
+def _error_detail(exc: Exception) -> str:
+    """Текст ошибки для клиента: детали HTTPException, без внутренностей прочих исключений."""
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
+    return "Внутренняя ошибка"
+
+
 async def handle_send_message(data: dict, user: User, db: AsyncSession):
     chat_id = _parse_uuid(data.get("chat_id"))
-    content = (data.get("content") or "").strip()
-
-    if not chat_id or not content:
+    raw_content = data.get("content")
+    if not chat_id or not isinstance(raw_content, str):
         return {"type": "error", "detail": "chat_id и content обязательны"}
-
-    membership = await _get_membership(chat_id, user.id, db)
-    if not membership:
-        return {"type": "error", "detail": "Нет доступа к чату"}
-
-    member, chat = membership
-    if chat.type == ChatType.channel and member.role == MemberRole.member:
-        return {"type": "error", "detail": "Только администраторы могут писать в канал"}
 
     reply_to_id = _parse_uuid(data.get("reply_to_id"))
     if data.get("reply_to_id") and not reply_to_id:
         return {"type": "error", "detail": "Некорректный reply_to_id"}
 
-    if reply_to_id:
-        from app.services.message_service import validate_reply_to
+    # Та же валидация и те же права, что и у REST-эндпоинта
+    try:
+        payload = MessageCreate(content=raw_content, reply_to_id=reply_to_id)
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        detail = str(first.get("msg", "Некорректное сообщение")).removeprefix("Value error, ")
+        return {"type": "error", "detail": detail}
 
-        try:
-            await validate_reply_to(reply_to_id, chat_id, db)
-        except Exception as exc:
-            detail = getattr(exc, "detail", "Некорректный ответ")
-            return {"type": "error", "detail": detail}
-
-    msg = Message(
-        chat_id=chat_id,
-        sender_id=user.id,
-        content=content,
-        type=MessageType.text,
-        reply_to_id=reply_to_id,
-    )
-    db.add(msg)
-    await db.commit()
-
-    result = await db.execute(
-        select(Message)
-        .where(Message.id == msg.id)
-        .options(
-            selectinload(Message.sender),
-            selectinload(Message.reply_to).selectinload(Message.sender),
-            selectinload(Message.reactions),
-        )
-    )
-    saved_msg = result.scalar_one()
-    msg_out = MessageOut.model_validate(saved_msg).model_dump(mode="json")
-
-    await broadcast_to_chat(str(chat_id), {"type": "new_message", "message": msg_out}, db)
+    try:
+        await message_service.send_message(chat_id, payload, user, db)
+    except HTTPException as exc:
+        return {"type": "error", "detail": str(exc.detail)}
     return None
 
 
@@ -246,30 +219,11 @@ async def handle_read(data: dict, user: User, db: AsyncSession):
     if not chat_id:
         return
 
-    membership = await _get_membership(chat_id, user.id, db)
-    if not membership:
-        return
-
-    member, _ = membership
     message_id = _parse_uuid(data.get("message_id"))
-    now = _utcnow()
-
-    member.last_read_at = now
-    if message_id:
-        member.last_read_message_id = message_id
-    await db.commit()
-
-    await broadcast_to_chat(
-        str(chat_id),
-        {
-            "type": "read_receipt",
-            "chat_id": str(chat_id),
-            "message_id": str(message_id) if message_id else None,
-            "user_id": str(user.id),
-            "read_at": now.isoformat(),
-        },
-        db,
-    )
+    try:
+        await chat_service.mark_chat_read(chat_id, user.id, db, message_id)
+    except HTTPException:
+        await db.rollback()
 
 
 async def handle_reaction(data: dict, user: User, db: AsyncSession) -> dict | None:
@@ -277,14 +231,15 @@ async def handle_reaction(data: dict, user: User, db: AsyncSession) -> dict | No
     chat_id = _parse_uuid(data.get("chat_id"))
     message_id = _parse_uuid(data.get("message_id"))
     emoji = data.get("emoji")
-    if not chat_id or not message_id or not emoji:
+    if not chat_id or not message_id or not isinstance(emoji, str) or not emoji:
         return {"type": "error", "detail": "chat_id, message_id и emoji обязательны"}
+    if len(emoji) > MAX_EMOJI_LENGTH:
+        return {"type": "error", "detail": "Некорректная реакция"}
 
-    from app.services.message_service import toggle_reaction
     try:
-        await toggle_reaction(chat_id, message_id, user.id, emoji, db)
-    except Exception as e:
-        return {"type": "error", "detail": str(e)}
+        await message_service.toggle_reaction(chat_id, message_id, user.id, emoji, db)
+    except HTTPException as e:
+        return {"type": "error", "detail": str(e.detail)}
     return None
 
 
@@ -390,17 +345,41 @@ async def handle_pin_message(data: dict, user: User, db: AsyncSession):
             db,
         )
         return None
-    except Exception as e:
-        return {"type": "error", "detail": str(e)}
+    except HTTPException as e:
+        return {"type": "error", "detail": str(e.detail)}
 
 
 # ---------- Main WS endpoint ----------
 
-async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
-    """Точка входа для WebSocket соединений. URL: ws://host/ws?token=<jwt>"""
+MAX_FRAME_BYTES = 64 * 1024          # SDP-offer с кандидатами укладывается с запасом
+RATE_LIMIT_WINDOW_SECONDS = 10
+RATE_LIMIT_MAX_FRAMES = 200          # ~20 кадров/с в среднем (ICE-кандидаты идут пачками)
+TOKEN_RECHECK_SECONDS = 60
 
-    # Аутентификация
-    payload = verify_token(token, "access")
+
+async def _authenticate(token: str | None, ticket: str | None) -> dict | None:
+    """Проверить билет (предпочтительно) или access-токен. Вернуть {"sub", "ver"}."""
+    if ticket:
+        payload = await redeem_ws_ticket(ticket)
+    elif token:
+        payload = verify_token(token, "access")
+    else:
+        payload = None
+
+    if not payload:
+        return None
+    if not await is_token_current(payload):
+        return None
+    return payload
+
+
+async def websocket_endpoint(websocket: WebSocket, token: str | None = None, ticket: str | None = None):
+    """
+    Точка входа для WebSocket соединений.
+    URL: ws://host/ws?ticket=<одноразовый билет из POST /auth/ws-ticket>
+    (устаревший вариант: ws://host/ws?token=<jwt>)
+    """
+    payload = await _authenticate(token, ticket)
     if not payload:
         await websocket.accept()
         await websocket.close(code=4001, reason="Unauthorized")
@@ -441,62 +420,92 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
         if was_offline:
             await notify_presence(str(parsed_uid), True, db)
 
+    loop = asyncio.get_running_loop()
+    window_started = loop.time()
+    frames_in_window = 0
+    last_token_check = loop.time()
+
     try:
         while True:
             raw = await websocket.receive_text()
+
+            if len(raw) > MAX_FRAME_BYTES:
+                await websocket.send_json({"type": "error", "detail": "Слишком большое сообщение"})
+                continue
+
+            now = loop.time()
+            if now - window_started > RATE_LIMIT_WINDOW_SECONDS:
+                window_started = now
+                frames_in_window = 0
+            frames_in_window += 1
+            if frames_in_window > RATE_LIMIT_MAX_FRAMES:
+                if frames_in_window == RATE_LIMIT_MAX_FRAMES + 1:
+                    await websocket.send_json({"type": "error", "detail": "Слишком много запросов"})
+                continue
+
+            # Пользователь вышел из аккаунта — закрываем и уже открытые сокеты
+            if now - last_token_check > TOKEN_RECHECK_SECONDS:
+                last_token_check = now
+                if not await is_token_current(payload):
+                    await websocket.close(code=4001, reason="Session revoked")
+                    break
+
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 await websocket.send_json({"type": "error", "detail": "Неверный JSON"})
                 continue
+            if not isinstance(data, dict):
+                await websocket.send_json({"type": "error", "detail": "Неверный формат"})
+                continue
 
             msg_type = data.get("type")
 
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+                # Продлеваем TTL presence-счётчика вместе с keepalive-ping'ом
+                try:
+                    ping_redis = await get_redis()
+                    await ping_redis.expire(f"user_connections:{parsed_uid}", 120)
+                except Exception:
+                    logger.exception("presence expire failed")
+                continue
+
             async with AsyncSessionLocal() as db:
                 result = await db.execute(select(User).where(User.id == parsed_uid))
-                user = result.scalar_one()
+                user = result.scalar_one_or_none()
                 if not user:
+                    await websocket.close(code=4004, reason="User not found")
                     break
 
-                if msg_type == "send_message":
-                    err = await handle_send_message(data, user, db)
+                # Ошибка в одном обработчике не должна рвать всё соединение
+                try:
+                    err = None
+                    if msg_type == "send_message":
+                        err = await handle_send_message(data, user, db)
+                    elif msg_type == "typing_start":
+                        await handle_typing(data, user, "start", db)
+                    elif msg_type == "typing_stop":
+                        await handle_typing(data, user, "stop", db)
+                    elif msg_type == "read":
+                        await handle_read(data, user, db)
+                    elif msg_type == "reaction":
+                        err = await handle_reaction(data, user, db)
+                    elif msg_type == "pin_message":
+                        err = await handle_pin_message(data, user, db)
+                    elif msg_type in ("call_offer", "call_answer", "ice_candidate", "call_end", "media_state"):
+                        err = await handle_call_signal(data, user, msg_type, db)
                     if err:
                         await websocket.send_json(err)
+                except WebSocketDisconnect:
+                    raise
+                except Exception as exc:
+                    logger.exception("ws handler %s failed", msg_type)
+                    await db.rollback()
+                    await websocket.send_json({"type": "error", "detail": _error_detail(exc)})
 
-                elif msg_type == "typing_start":
-                    await handle_typing(data, user, "start", db)
-
-                elif msg_type == "typing_stop":
-                    await handle_typing(data, user, "stop", db)
-
-                elif msg_type == "read":
-                    await handle_read(data, user, db)
-
-                elif msg_type == "reaction":
-                    err = await handle_reaction(data, user, db)
-                    if err:
-                        await websocket.send_json(err)
-
-                elif msg_type == "pin_message":
-                    err = await handle_pin_message(data, user, db)
-                    if err:
-                        await websocket.send_json(err)
-
-                elif msg_type in ("call_offer", "call_answer", "ice_candidate", "call_end", "media_state"):
-                    err = await handle_call_signal(data, user, msg_type, db)
-                    if err:
-                        await websocket.send_json(err)
-
-                elif msg_type == "ping":
-                    await websocket.send_json({"type": "pong"})
-                    # Продлеваем TTL presence-счётчика вместе с keepalive-ping'ом
-                    try:
-                        ping_redis = await get_redis()
-                        await ping_redis.expire(f"user_connections:{parsed_uid}", 120)
-                    except Exception:
-                        logger.exception("presence expire failed")
-
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
+        # RuntimeError: отправка в уже закрытый сокет
         pass
     finally:
         listener_task.cancel()

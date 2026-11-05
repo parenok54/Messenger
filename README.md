@@ -13,7 +13,7 @@
 [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js&logoColor=white)](https://nextjs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-7-DC382D&logo=redis&logoColor=white)](https://redis.io/)
-[![tests](https://img.shields.io/badge/tests-37%20passed-brightgreen)](#-testing)
+[![tests](https://img.shields.io/badge/tests-121%20passed-brightgreen)](#-testing)
 
 </div>
 
@@ -51,24 +51,26 @@
 ## ✨ Features
 
 **Conversations**
-- Three chat types — private, group and channel — with role-based permissions (`owner` / `admin` / `member`). In channels only admins can post.
-- Text messages with **replies**, in-place **editing** and soft **deletion**.
+- Three chat types — private, group and channel — with role-based permissions (`owner` / `admin` / `member`), **custom roles** with granular permissions (manage roles / members, delete & pin messages, edit chat info, post) and muting. In channels only admins can post.
+- Group / channel management: rename, description, avatar, ownership transfer, deletion by the owner.
+- Text messages with **replies**, **reactions**, **pinning**, in-place **editing** and soft **deletion** (moderators can delete others' messages).
 - Media &amp; file attachments (image, video, audio, document) with server-side MIME validation and size limits.
-- Cursor-based **history pagination** via `before_id`.
+- Stable cursor-based **history pagination** via `before_id` (keyset on `created_at, id`); chat list ordered by latest activity.
 
 **Real-time**
-- Live message delivery, typing indicators and read receipts.
+- Live message delivery, typing indicators and read receipts; membership, role and chat-info changes are reflected instantly for everyone.
+- Resilient connection: one-time WebSocket tickets, automatic reconnect with exponential backoff, catch-up of events missed while offline, and REST fallback when sending during a reconnect.
 - **Presence**: online/offline status that correctly handles multiple tabs and multiple server processes.
 - A single WebSocket connection per app instance, with automatic reconnect and keep-alive ping.
 
 **Calls**
 - 1-to-1 audio and video calls using **WebRTC**, with the full `offer` / `answer` / `ice_candidate` handshake tunneled through the same WebSocket as chat events.
-- Incoming-call banner, and signalling restricted to users who actually share a private chat.
+- Incoming-call banner, and signalling restricted to users who actually share a chat.
 
 **Auth**
-- Passwordless **phone-number + OTP** sign-in — the flow Telegram made standard.
-- JWT access tokens with **rotating refresh tokens**, stored in Redis.
-- Automatic token refresh on `401` via an Axios interceptor, with the refreshed token propagated to the WebSocket layer.
+- Sign-in with a **one-time code** sent to e-mail (by e-mail or by phone number), or with **username / password**; one-click **demo accounts**.
+- Short-lived (1 h) JWT access tokens with **rotating refresh tokens** stored in Redis, revocable on logout; one-time **WebSocket tickets**.
+- Single-flight token refresh on `401` (concurrent requests share one refresh, so token rotation never logs you out).
 
 ---
 
@@ -116,10 +118,10 @@ sender ──▶ publish_to_user(bob) ──▶ Redis channel "user:{bob}"
 
 | Layer | Choices |
 |---|---|
-| **Backend** | FastAPI 0.115 · SQLAlchemy 2 (async) · asyncpg · Redis 7 · python-jose · phonenumbers |
+| **Backend** | FastAPI 0.115 · SQLAlchemy 2 (async) · Alembic · asyncpg · Redis 7 · python-jose · phonenumbers |
 | **Frontend** | Next.js 14 (App Router) · React 18 · TypeScript · Zustand · Axios · Tailwind CSS |
 | **Infrastructure** | Docker Compose · PostgreSQL 16 · Redis 7 · Adminer |
-| **Testing** | pytest · pytest-asyncio (37 tests) |
+| **Testing** | pytest · pytest-asyncio (121 tests) · GitHub Actions |
 
 ---
 
@@ -156,9 +158,10 @@ docker compose up --build
 
 ### 3. Sign in
 
-`DEBUG=True` returns the OTP code directly in the `POST /auth/send-code` response, so no real
-SMS is needed — the login screen even auto-fills it. Open **two browser windows**
-(one incognito) with different phone numbers to watch real-time delivery and calls work.
+The quickest way in is the **demo login** buttons (`alex`, `anna`, `guest`) on the login screen.
+For code-based sign-in without SMTP configured, `DEBUG=True` prints the code to the backend log.
+Open **two browser windows** (one incognito) with different accounts to watch real-time delivery
+and calls work.
 
 ---
 
@@ -179,7 +182,21 @@ cp .env.example .env           # then fill in DATABASE_URL, REDIS_URL, SECRET_KE
 uvicorn app.main:app --reload
 ```
 
-Tables are created automatically on startup.
+The schema is managed by **Alembic** and migrations are applied automatically on startup
+(guarded by a PostgreSQL advisory lock, so several workers can start at once). Databases
+created by older versions (via `create_all`) are detected, brought up to date and stamped.
+
+```bash
+alembic revision --autogenerate -m "add something"   # after changing models
+alembic upgrade head                                 # apply manually (optional)
+```
+
+**Docker image settings** (`backend/docker-entrypoint.sh`): the container runs as an
+unprivileged user; `UVICORN_RELOAD=true` enables auto-reload (default in Compose, since the
+source is mounted), `UVICORN_WORKERS=N` runs several processes in production, and
+`FORWARDED_ALLOW_IPS` lists the reverse proxies trusted for `X-Forwarded-For`
+(needed for per-IP rate limits behind nginx/traefik). `GET /health` is liveness,
+`GET /health/ready` checks PostgreSQL and Redis.
 
 </details>
 
@@ -188,9 +205,19 @@ Tables are created automatically on startup.
 
 ```bash
 cd frontend
-npm install
-npm run dev
+npm ci
+npm run dev        # http://localhost:3000
 ```
+
+Checks (the same ones CI runs, `.github/workflows/frontend.yml`):
+
+```bash
+npx tsc --noEmit && npx next lint --max-warnings 0 && npm run build
+```
+
+`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_WS_URL` and the optional `NEXT_PUBLIC_TURN_*` variables are
+baked into the client bundle **at build time** — in Docker they are build args
+(see `docker-compose.yml`), so rebuild the image after changing them.
 
 </details>
 
@@ -206,38 +233,55 @@ REST (all under `/api/v1`, JWT bearer except where noted) plus one WebSocket.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `POST` | `/auth/send-code` | Send an OTP to a phone number (no auth) |
-| `POST` | `/auth/verify` | Exchange OTP for access + refresh tokens (no auth) |
+| `POST` | `/auth/send-code` | Send a one-time code (no auth) |
+| `POST` | `/auth/verify` | Exchange the code for access + refresh tokens (no auth) |
+| `POST` | `/auth/login-password` | Sign in with username / e-mail / phone + password (no auth) |
+| `POST` | `/auth/register-password` | Register with username + password (no auth) |
+| `POST` | `/auth/demo-login` | Sign in as a demo user: `alex`, `anna`, `guest` (no auth) |
 | `POST` | `/auth/refresh` | Rotate tokens (no auth) |
+| `POST` | `/auth/logout` | Revoke all tokens and open WebSockets |
+| `POST` | `/auth/ws-ticket` | One-time 60-second WebSocket ticket |
 | `GET` | `/users/me` | Current user profile |
 | `PATCH` | `/users/me` | Update profile (username, display name, bio) |
+| `POST` | `/users/me/email/send-code` | Send a code to a new e-mail |
+| `POST` | `/users/me/email/verify` | Confirm the code and attach the e-mail |
 | `POST` | `/users/me/avatar` | Upload an avatar |
 | `GET` | `/users/search?q=` | Search users by name / username |
 | `GET` | `/users/{user_id}` | Public profile |
-| `GET` | `/chats` | List my chats (with last message + unread count) |
+| `GET` | `/chats` | My chats (last message, unread count), latest activity first |
 | `POST` | `/chats` | Create a private / group / channel chat |
 | `GET` | `/chats/{chat_id}` | Fetch a single chat |
-| `POST` | `/chats/{chat_id}/members/{user_id}` | Add a member (admin/owner only) |
+| `PATCH` | `/chats/{chat_id}` | Rename / change description (`can_change_info`) |
+| `DELETE` | `/chats/{chat_id}` | Delete a group / channel (owner) |
+| `POST` / `DELETE` | `/chats/{chat_id}/avatar` | Set / remove the chat avatar (`can_change_info`) |
+| `POST` | `/chats/{chat_id}/members/{user_id}` | Add a member (`can_manage_members`) |
+| `DELETE` | `/chats/{chat_id}/members/{user_id}` | Remove a member, or leave |
+| `PATCH` | `/chats/{chat_id}/members/{user_id}/role` | Change role, custom role, permissions; transfer ownership |
+| `GET` / `POST` | `/chats/{chat_id}/roles` | List / create custom roles |
+| `PATCH` / `DELETE` | `/chats/{chat_id}/roles/{role_id}` | Edit / delete a custom role |
 | `POST` | `/chats/{chat_id}/read` | Mark the chat as read |
-| `GET` | `/chats/{chat_id}/messages?before_id=` | Cursor-paginated history |
+| `POST` / `DELETE` | `/chats/{chat_id}/pin[/{message_id}]` | Pin / unpin a message (`can_pin_messages`) |
+| `GET` | `/chats/{chat_id}/messages?before_id=&limit=` | Cursor-paginated history |
 | `POST` | `/chats/{chat_id}/messages` | Send a text message |
 | `POST` | `/chats/{chat_id}/messages/upload` | Send an attachment |
 | `PATCH` | `/chats/{chat_id}/messages/{id}` | Edit my message |
-| `DELETE` | `/chats/{chat_id}/messages/{id}` | Soft-delete my message |
+| `DELETE` | `/chats/{chat_id}/messages/{id}` | Delete a message (mine, or any with `can_delete_messages`) |
+| `POST` | `/chats/{chat_id}/messages/{id}/reactions` | Toggle a reaction |
 
 </details>
 
 <details>
-<summary><b>WebSocket</b> — <code>/ws?token=...</code></summary>
+<summary><b>WebSocket</b> — <code>/ws?ticket=...</code></summary>
 
-**Client → server:** `send_message`, `typing_start`, `typing_stop`, `read`,
-`call_offer`, `call_answer`, `ice_candidate`, `call_end`, `ping`.
+**Client → server:** `send_message`, `typing_start`, `typing_stop`, `read`, `reaction`,
+`pin_message`, `call_offer`, `call_answer`, `ice_candidate`, `call_end`, `media_state`, `ping`.
 
-**Server → client:** `new_message`, `message_edited`, `message_deleted`, `typing`,
-`read_receipt`, `member_added`, `user_online`, `call_offer`, `call_answer`,
-`ice_candidate`, `call_end`, `pong`, `error`.
+**Server → client:** `new_message`, `message_edited`, `message_deleted`, `message_reaction`,
+`chat_pinned_message`, `typing`, `read_receipt`, `member_added`, `member_removed`,
+`member_role_changed`, `chat_roles_updated`, `chat_updated`, `chat_deleted`, `user_online`,
+`call_offer`, `call_answer`, `ice_candidate`, `call_end`, `media_state`, `pong`, `error`.
 
-The full handshake is documented in [`backend/app/ws/gateway.py`](backend/app/ws/gateway.py).
+The full protocol is documented in [`backend/app/ws/gateway.py`](backend/app/ws/gateway.py).
 
 </details>
 
@@ -249,19 +293,25 @@ The full handshake is documented in [`backend/app/ws/gateway.py`](backend/app/ws
 <summary><b>Backend</b></summary>
 
 ```
-backend/app/
-├── main.py              # app wiring, CORS, routers, /uploads mount, /ws
-├── core/
-│   ├── config.py        # pydantic settings + startup safety checks
-│   ├── database.py      # async engine + session factory
-│   ├── redis.py         # async Redis client
-│   ├── security.py      # JWT issue/verify
-│   └── storage.py       # local file upload with MIME-based extensions
-├── models/              # SQLAlchemy: User, Chat, ChatMember, Message
-├── schemas/             # Pydantic request/response models
-├── services/            # business logic (auth, chat, message) + deps
-├── api/                 # REST routers
-└── ws/gateway.py        # WebSocket: delivery, presence, call signalling
+backend/
+├── alembic/             # migrations (baseline 0001 + future revisions)
+├── docker-entrypoint.sh # non-root start, reload / workers / proxy settings
+├── tests/               # unit tests + tests/integration (real server, Postgres, Redis)
+└── app/
+    ├── main.py          # app wiring, logging, security headers, health checks, /ws
+    ├── core/
+    │   ├── config.py      # pydantic settings + startup safety checks
+    │   ├── database.py    # async engine, sessions, migrations on startup
+    │   ├── redis.py       # async Redis client
+    │   ├── security.py    # JWT issue/verify, password hashing
+    │   ├── sessions.py    # session versions (token revocation)
+    │   ├── rate_limit.py  # Redis fixed-window rate limiter
+    │   └── storage.py     # uploads: safe extensions, size limits, image sniffing
+    ├── models/          # SQLAlchemy: User, Chat, ChatMember, ChatRole, Message, MessageReaction
+    ├── schemas/         # Pydantic request/response models with input limits
+    ├── services/        # business logic (auth, chat, message), events fan-out, deps
+    ├── api/             # REST routers
+    └── ws/gateway.py    # WebSocket: delivery, presence, call signalling
 ```
 
 </details>
@@ -272,14 +322,15 @@ backend/app/
 ```
 frontend/
 ├── app/
-│   ├── (auth)/login/    # phone + OTP flow
-│   └── (main)/page.tsx  # chat shell, search, modals
-├── components/chat/     # ChatList, ChatWindow, CallModal, IncomingCallBanner, …
-├── context/             # WebSocketContext
-├── hooks/useWebSocket.ts# single socket, reconnect, event → store
-├── lib/api.ts           # Axios + 401 refresh interceptor
-├── store/useStore.ts    # Zustand (auth + chat state)
-└── types/               # shared TS types & WS event union
+│   ├── (auth)/login/      # code / password / demo sign-in
+│   └── (main)/page.tsx    # chat shell, search, modals
+├── components/chat/       # ChatList, ChatWindow, ChatInfoModal, CallModal, ProfileModal, …
+├── context/               # WebSocketContext
+├── hooks/useWebSocket.ts  # single socket: tickets, backoff reconnect, catch-up, event → store
+├── lib/api.ts             # Axios + single-flight 401 refresh
+├── lib/permissions.ts     # chat permission rules mirrored from the backend (UI only)
+├── store/useStore.ts      # Zustand (auth + chat state), cleared on logout
+└── types/                 # shared TS types & WS event union
 ```
 
 </details>
@@ -290,15 +341,20 @@ frontend/
 
 Built with real-world concerns in mind, even as a portfolio piece:
 
-- **Passwordless auth** — no passwords to leak. OTP codes live in Redis with a 5-minute TTL. In production, real SMS goes through Twilio (in `DEBUG` the code is returned in the API for local dev only).
-- **Upload hardening** — server-side MIME allow-list, an SVG block-list (SVG can carry script → XSS), size caps, and file extensions derived from the *validated MIME type* rather than the client filename. `delete_file` guards against path traversal.
-- **Authorization on every write** — chat membership is checked before posting / reading / typing; edits and deletes confirm the message belongs to the chat in the URL; call signalling requires the two users to actually share a private chat.
-- **Input safety** — `ilike` search escapes `%` / `_` / `\` so user input can't break the `LIKE` pattern; malformed UUIDs in WS frames are rejected without dropping the connection.
-- **Secrets** — Compose refuses to boot without `SECRET_KEY` / `POSTGRES_PASSWORD`, and the backend refuses to start in production with the default key. `.env` files are git-ignored.
+- **Code-based sign-in** — one-time 6-digit codes (CSPRNG) live in Redis for 5 minutes, are compared in constant time, and are burned after 5 wrong attempts. A typo doesn't burn the code. Codes are logged **only** in `DEBUG` (when SMTP/SMS isn't configured).
+- **No account takeover via e-mail linking** — a legacy phone-only account can attach an e-mail only after confirming a code sent **to that phone**, never to the e-mail the requester typed. Changing e-mail on a signed-in account also requires a code (`/users/me/email/*`). Registration data is fixed at the `send-code` step and can't be swapped at `verify`.
+- **Rate limiting** (Redis, shared across workers) on sending codes, verifying, password login, registration, demo login and token refresh. Password checks run against a dummy hash for unknown logins, so response time doesn't reveal which logins exist.
+- **Revocable sessions** — every token carries a session version; `logout` bumps it, invalidating refresh *and* still-valid access tokens, and closes open WebSockets.
+- **WebSocket** — connect with a one-time 60-second ticket (`POST /auth/ws-ticket` → `/ws?ticket=…`) instead of putting the JWT into the URL. Frames are size- and rate-limited; one failing handler can't drop the connection; the same validation and permission checks as REST apply.
+- **Upload hardening** — server-side MIME allow-list with a block-list for markup (SVG/HTML/XML/XHTML/JS), file extensions taken only from a safe list, streamed size limits, sanitized display names. Avatars are verified by magic bytes. `/uploads` is served with `nosniff`, a sandboxing CSP and `Content-Disposition: attachment` for anything that isn't media. Deleting a message deletes its attachment.
+- **Authorization on every write** — chat membership is checked before posting / reading / typing; muted members can't post; pinning and deleting others' messages require the matching permission; role management follows a hierarchy (only the owner can grant role management — directly or via a custom role — or touch members who hold it; ownership transfer leaves exactly one owner); call signalling requires the two users to share a chat.
+- **Input safety** — length limits on every user-supplied string, `ilike` search escapes `%` / `_` / `\`, malformed UUIDs and bad payloads return 4xx instead of 500.
+- **Secrets & deployment** — the backend refuses to start with `DEBUG=False` and a default or short (< 32 chars) `SECRET_KEY`; `DEBUG` is off unless set explicitly. Compose doesn't publish Redis at all and binds Postgres / Adminer to `127.0.0.1`.
+- **Demo login** (`alex` / `anna` / `guest`) is intentionally open so the app can be shown without signing up.
 
 **Known trade-offs** (left intentionally, listed honestly):
 - `/uploads` is served unauthenticated — safe here only because filenames are unguessable UUIDs. In production I'd front it with signed URLs / a CDN.
-- The JWT travels in the WebSocket query string (a browser WebSocket limitation). Production should use a short-lived ticket or a cookie.
+- `?token=` on the WebSocket is still accepted for backward compatibility until the frontend switches to tickets.
 
 ---
 
@@ -306,21 +362,33 @@ Built with real-world concerns in mind, even as a portfolio piece:
 
 ```bash
 cd backend
+pytest                       # unit tests — no database needed
+```
+
+**Integration tests** start a real server against PostgreSQL and Redis and exercise the API and
+WebSocket end-to-end — auth flows, rate limits, permissions and role hierarchy, uploads,
+pagination, real-time events, presence and call signalling:
+
+```bash
+createdb messenger_test
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:password@localhost:5432/messenger_test \
+TEST_REDIS_URL=redis://localhost:6379/15 \
 pytest
 ```
 
-37 unit tests covering `SECRET_KEY` handling, the upload MIME allow-list / block-list,
-extension mapping, JWT round-trips and UUID parsing. They caught real bugs while being
-written — e.g. the SVG gap in the allow-list.
+> The Redis database from `TEST_REDIS_URL` is flushed before every test — never point it at real data.
+
+121 tests in total (80 unit + 41 integration). CI (`.github/workflows/backend.yml`) runs them all
+on every push, plus `alembic check` to make sure every model change ships with a migration.
 
 ---
 
 ## 🗺 Roadmap / known limitations
 
-- **Migrations** — the schema is currently created with `create_all()` on startup. Alembic is a dependency but not wired up; real schema evolution needs it.
-- **Rich group/channel UI** — the WS + backend fully support groups & channels; the front-end leans toward the 1-to-1 experience.
+- **Phone numbers at registration** aren't verified (that needs an SMS provider).
 - **End-to-end encryption** — messages are stored server-side; true E2E would be a major next step.
 - **Push notifications** for offline users (the FCM slot was anticipated in the original design).
+- **Calls through strict NAT** need a TURN server — set `NEXT_PUBLIC_TURN_URLS` / `_USERNAME` / `_CREDENTIAL` (e.g. coturn); only public STUN is configured by default.
 
 ---
 

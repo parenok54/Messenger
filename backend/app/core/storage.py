@@ -1,13 +1,15 @@
 import os
+import re
+import unicodedata
 import uuid
 
 import aiofiles
+from fastapi import HTTPException, UploadFile
 
-from app.core.config import settings
+from app.core.config import settings, SAFE_FILE_EXTENSIONS
 
 # Расширение определяется по MIME-типу, а не по имени файла,
 # чтобы загрузчик не мог прислать например "evil.php".
-import re
 
 _EXTENSION_BY_TYPE = {
     "image/jpeg": "jpg",
@@ -51,13 +53,87 @@ def _extension_for(content_type: str | None, filename: str | None = None) -> str
         if clean_ct in _EXTENSION_BY_TYPE:
             return _EXTENSION_BY_TYPE[clean_ct]
 
+    # Расширение из имени файла допускается только из белого списка:
+    # иначе "x.xhtml" / "x.xml" / "x.svgz" отдавались бы браузеру как
+    # исполняемые документы (stored XSS).
     if filename and "." in filename:
         ext = filename.rsplit(".", 1)[-1].lower().strip()
-        blocked_exts = {e.strip().lower() for e in settings.BLOCKED_EXTENSIONS.split(",") if e.strip()}
-        if ext and ext not in blocked_exts and re.match(r"^[a-z0-9]{1,10}$", ext):
+        if ext in SAFE_FILE_EXTENSIONS:
             return ext
 
     return "bin"
+
+
+_CHUNK_SIZE = 1024 * 1024
+
+
+async def read_upload_limited(file: UploadFile, max_size: int) -> bytes:
+    """
+    Прочитать загруженный файл частями, не больше max_size байт.
+    Не загружает в память гигабайтный файл целиком перед проверкой размера.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_size:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Файл слишком большой (макс. {max_size // (1024 * 1024)} МБ)",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(status_code=400, detail="Пустой файл")
+    return data
+
+
+_MAX_FILENAME_LENGTH = 255
+
+
+def sanitize_filename(filename: str | None) -> str:
+    """
+    Отображаемое имя файла: без путей и управляющих символов, разумной длины.
+    На диск файл всё равно сохраняется под UUID-именем.
+    """
+    name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch for ch in name if unicodedata.category(ch)[0] != "C").strip()
+    if not name or name in {".", ".."}:
+        name = "file"
+    if len(name) > _MAX_FILENAME_LENGTH:
+        if "." in name:
+            stem, ext = name.rsplit(".", 1)
+            ext = ext[:16]
+            name = f"{stem[: _MAX_FILENAME_LENGTH - len(ext) - 1]}.{ext}"
+        else:
+            name = name[:_MAX_FILENAME_LENGTH]
+    return name
+
+
+# Сигнатуры растровых форматов, допустимых для аватаров.
+_IMAGE_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "image/bmp": (b"BM",),
+}
+
+AVATAR_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/heic"})
+
+
+def detect_image_type(data: bytes) -> str | None:
+    """Определить формат изображения по содержимому (а не по заявленному MIME)."""
+    for mime, sigs in _IMAGE_SIGNATURES.items():
+        if any(data.startswith(sig) for sig in sigs):
+            return mime
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"mif1", b"msf1", b"heim", b"heis"):
+        return "image/heic"
+    return None
 
 
 async def upload_file(file_bytes: bytes, filename: str, content_type: str) -> str:

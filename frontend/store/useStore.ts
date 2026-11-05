@@ -47,6 +47,9 @@ export const useAuthStore = create<AuthState>((set) => ({
       localStorage.removeItem('refresh_token');
     }
     set({ user: null, token: null });
+    // Чаты и сообщения предыдущего пользователя не должны остаться в памяти
+    // (на общем устройстве следующий вошедший увидел бы чужую переписку).
+    useChatStore.getState().reset();
   },
 }));
 
@@ -108,17 +111,25 @@ interface ChatState {
   setChatPinnedMessage: (chatId: string, pinnedMessageId: string | null, pinnedMessage: Message | null) => void;
   updateChat: (chat: Chat) => void;
   removeChat: (chatId: string) => void;
+  patchChat: (chatId: string, patch: Partial<Chat>) => void;
+  prependMessages: (chatId: string, messages: Message[]) => void;
+  reset: () => void;
   setActiveCall: (call: CallSession | null) => void;
   setIncomingCall: (call: CallSession | null) => void;
 }
 
+const initialChatState = {
+  chats: [] as Chat[],
+  activeChatId: null as string | null,
+  messages: {} as Record<string, Message[]>,
+  typingUsers: {} as Record<string, string[]>,
+  activeCall: null as CallSession | null,
+  incomingCall: null as CallSession | null,
+};
+
 export const useChatStore = create<ChatState>((set) => ({
-  chats: [],
-  activeChatId: null,
-  messages: {},
-  typingUsers: {},
-  activeCall: null,
-  incomingCall: null,
+  ...initialChatState,
+  reset: () => set({ ...initialChatState }),
   setActiveCall: (activeCall) => set({ activeCall }),
   setIncomingCall: (incomingCall) => set({ incomingCall }),
   setChats: (chats) => set({ chats }),
@@ -133,22 +144,44 @@ export const useChatStore = create<ChatState>((set) => ({
       if (current.some((m) => m.id === msg.id)) return state;
       const updatedMessages = [...current, msg];
 
-      // Обновляем также last_message и unread_count в chats
-      const updatedChats = state.chats.map((c) => {
+      // Своё сообщение (например, из другой вкладки) не делает чат непрочитанным
+      const myId = useAuthStore.getState().user?.id;
+      const isMine = Boolean(myId && msg.sender?.id === myId);
+
+      // Обновляем last_message и unread_count, и поднимаем чат наверх списка
+      let target: Chat | undefined;
+      const rest = state.chats.filter((c) => {
         if (c.id === chatId) {
-          const isCurrentChatActive = state.activeChatId === chatId;
-          return {
-            ...c,
-            last_message: msg,
-            unread_count: isCurrentChatActive ? 0 : c.unread_count + 1,
-          };
+          target = c;
+          return false;
         }
-        return c;
+        return true;
       });
+      const updatedChats = target
+        ? [
+            {
+              ...target,
+              last_message: msg,
+              unread_count: state.activeChatId === chatId || isMine ? 0 : target.unread_count + 1,
+            },
+            ...rest,
+          ]
+        : state.chats;
 
       return {
         messages: { ...state.messages, [chatId]: updatedMessages },
         chats: updatedChats,
+      };
+    }),
+  prependMessages: (chatId, older) =>
+    set((state) => {
+      const current = state.messages[chatId] || [];
+      const known = new Set(current.map((m) => m.id));
+      return {
+        messages: {
+          ...state.messages,
+          [chatId]: [...older.filter((m) => !known.has(m.id)), ...current],
+        },
       };
     }),
   updateMessage: (chatId, msg) =>
@@ -159,6 +192,10 @@ export const useChatStore = create<ChatState>((set) => ({
           m.id === msg.id ? msg : m
         ),
       },
+      // Отредактированное последнее сообщение должно обновиться и в списке чатов
+      chats: state.chats.map((c) =>
+        c.id === chatId && c.last_message?.id === msg.id ? { ...c, last_message: msg } : c
+      ),
     })),
   updateMessageReactions: (chatId, messageId, reactions) =>
     set((state) => ({
@@ -236,14 +273,32 @@ export const useChatStore = create<ChatState>((set) => ({
           : c
       ),
     })),
+  // Ответ GET /chats/{id} не содержит последнего сообщения и счётчика
+  // непрочитанных — сохраняем их, иначе они пропадали из списка чатов
   updateChat: (updatedChat) =>
     set((state) => ({
-      chats: state.chats.map((c) => (c.id === updatedChat.id ? updatedChat : c)),
+      chats: state.chats.map((c) =>
+        c.id === updatedChat.id
+          ? {
+              ...updatedChat,
+              last_message: updatedChat.last_message ?? c.last_message,
+              unread_count: c.unread_count,
+            }
+          : c
+      ),
     })),
   removeChat: (chatId) =>
+    set((state) => {
+      const { [chatId]: _dropped, ...messages } = state.messages;
+      return {
+        chats: state.chats.filter((c) => c.id !== chatId),
+        messages,
+        activeChatId: state.activeChatId === chatId ? null : state.activeChatId,
+      };
+    }),
+  patchChat: (chatId, patch) =>
     set((state) => ({
-      chats: state.chats.filter((c) => c.id !== chatId),
-      activeChatId: state.activeChatId === chatId ? null : state.activeChatId,
+      chats: state.chats.map((c) => (c.id === chatId ? { ...c, ...patch } : c)),
     })),
   setTyping: (chatId, userId, isTyping) =>
     set((state) => {

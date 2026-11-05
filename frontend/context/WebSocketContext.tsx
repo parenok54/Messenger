@@ -3,19 +3,20 @@
 import React, { createContext, useContext } from 'react';
 
 interface WebSocketContextValue {
-  sendMessage: (chatId: string, content: string, replyToId?: string) => void;
+  /** false — сокет не подключён: вызывающий должен отправить через REST. */
+  sendMessage: (chatId: string, content: string, replyToId?: string) => boolean;
   sendTyping: (chatId: string, isTyping: boolean) => void;
   sendRead: (chatId: string, messageId?: string) => void;
-  sendReaction: (chatId: string, messageId: string, emoji: string) => void;
+  sendReaction: (chatId: string, messageId: string, emoji: string) => boolean;
   sendPinMessage: (chatId: string, messageId: string | null) => void;
   sendWsRaw: (payload: any) => void;
 }
 
 const WebSocketContext = createContext<WebSocketContextValue>({
-  sendMessage: () => {},
+  sendMessage: () => false,
   sendTyping: () => {},
   sendRead: () => {},
-  sendReaction: () => {},
+  sendReaction: () => false,
   sendPinMessage: () => {},
   sendWsRaw: () => {},
 });

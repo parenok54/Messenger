@@ -18,12 +18,30 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 
+// STUN находит публичный адрес, но за симметричным NAT (частый случай в
+// мобильных сетях) прямое соединение невозможно — нужен TURN-ретранслятор.
+// Его задают переменными окружения при сборке, например для coturn:
+//   NEXT_PUBLIC_TURN_URLS=turn:turn.example.com:3478,turns:turn.example.com:5349
+//   NEXT_PUBLIC_TURN_USERNAME=...  NEXT_PUBLIC_TURN_CREDENTIAL=...
+const TURN_URLS = (process.env.NEXT_PUBLIC_TURN_URLS || '')
+  .split(',')
+  .map((u) => u.trim())
+  .filter(Boolean);
+
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
+    ...(TURN_URLS.length
+      ? [
+          {
+            urls: TURN_URLS,
+            username: process.env.NEXT_PUBLIC_TURN_USERNAME || undefined,
+            credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL || undefined,
+          },
+        ]
+      : []),
   ],
   iceCandidatePoolSize: 10,
 };
@@ -396,6 +414,9 @@ export function CallModal({ call, onClose }: CallModalProps) {
       }
       if (pc) pc.close();
     };
+    // Намеренно один раз: CallModal монтируется заново для каждого звонка,
+    // а пересоздание RTCPeerConnection посреди разговора оборвало бы его
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const endCall = (sendEndSignal = true) => {

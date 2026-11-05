@@ -6,12 +6,15 @@ import React, {
   useEffect,
   useCallback,
   useMemo,
+  useLayoutEffect,
   ChangeEvent,
   FormEvent,
 } from 'react';
 import { useAuthStore, useChatStore, useLanguageStore } from '@/store/useStore';
 import { useWebSocketContext } from '@/context/WebSocketContext';
 import { messagesApi, chatsApi } from '@/lib/api';
+import { canDeleteOthersMessages, canPinMessages, canPostMessages, findMember } from '@/lib/permissions';
+import { WS_RECONNECTED_EVENT } from '@/hooks/useWebSocket';
 import { formatUserStatus } from '@/lib/formatStatus';
 import { Message, Reaction, ChatMember } from '@/types';
 import { Lang } from '@/lib/i18n';
@@ -184,6 +187,8 @@ const POPULAR_EMOJIS = [
 ];
 
 const EMPTY_ARRAY: any[] = [];
+const PAGE_SIZE = 50;
+const MAX_MESSAGE_LENGTH = 4096;
 
 export function ChatWindow() {
   const activeChatId = useChatStore((s) => s.activeChatId);
@@ -191,6 +196,8 @@ export function ChatWindow() {
   const chats = useChatStore((s) => s.chats);
   const allMessages = useChatStore((s) => s.messages);
   const setMessages = useChatStore((s) => s.setMessages);
+  const prependMessages = useChatStore((s) => s.prependMessages);
+  const addMessageStore = useChatStore((s) => s.addMessage);
   const deleteMessageStore = useChatStore((s) => s.deleteMessage);
   const markChatRead = useChatStore((s) => s.markChatRead);
   const setChatPinnedMessage = useChatStore((s) => s.setChatPinnedMessage);
@@ -202,7 +209,7 @@ export function ChatWindow() {
   const messages = activeChatId ? (allMessages[activeChatId] || EMPTY_ARRAY) : EMPTY_ARRAY;
   const typingUsers = activeChatId ? (allTypingUsers[activeChatId] || EMPTY_ARRAY) : EMPTY_ARRAY;
 
-  const { sendMessage, sendTyping, sendRead, sendReaction, sendPinMessage } = useWebSocketContext();
+  const { sendMessage, sendTyping, sendRead, sendReaction } = useWebSocketContext();
 
   // Состояния ввода
   const [inputText, setInputText] = useState('');
@@ -221,11 +228,9 @@ export function ChatWindow() {
       const res = await chatsApi.pinMessage(activeChatId, messageId);
       const pinnedMsg = res.data.pinned_message || messages.find((m: Message) => m.id === messageId) || null;
       setChatPinnedMessage(activeChatId, messageId, pinnedMsg);
-      sendPinMessage(activeChatId, messageId);
-      soundEffects.playPin();
       toast.success(lang === 'ky' ? 'Билдирүү бекемделди' : lang === 'en' ? 'Message pinned' : 'Сообщение закреплено');
-    } catch {
-      toast.error('Не удалось закрепить сообщение');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось закрепить сообщение');
     }
   };
 
@@ -234,10 +239,9 @@ export function ChatWindow() {
     try {
       await chatsApi.unpinMessage(activeChatId);
       setChatPinnedMessage(activeChatId, null, null);
-      sendPinMessage(activeChatId, null);
       toast.success(lang === 'ky' ? 'Бекемдөө алынды' : lang === 'en' ? 'Message unpinned' : 'Сообщение откреплено');
-    } catch {
-      toast.error('Не удалось открепить сообщение');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось открепить сообщение');
     }
   };
 
@@ -296,7 +300,11 @@ export function ChatWindow() {
 
   const handleToggleReaction = (messageId: string, emoji: string) => {
     if (!activeChatId) return;
-    sendReaction(activeChatId, messageId, emoji);
+    if (sendReaction(activeChatId, messageId, emoji)) return;
+    // Сокет переподключается — отправляем через REST, ответ придёт событием
+    messagesApi.toggleReaction(activeChatId, messageId, emoji).catch((err) => {
+      toast.error(err.response?.data?.detail || 'Не удалось поставить реакцию');
+    });
   };
 
   // Скролл к цитируемому или найденному сообщению
@@ -324,9 +332,43 @@ export function ChatWindow() {
 
   const activeChat = chats.find((c) => c.id === activeChatId);
 
-  // Права на отправку сообщений (в каналах только владелец/админ могут публиковать)
-  const currentMember = activeChat?.members.find((m) => m.user.id === currentUser?.id);
-  const canPost = activeChat?.type !== 'channel' || currentMember?.role === 'owner' || currentMember?.role === 'admin';
+  // Права — те же правила, что на сервере (lib/permissions.ts)
+  const currentMember = findMember(activeChat, currentUser?.id);
+  const canPost = canPostMessages(currentMember, activeChat);
+  const canPin = canPinMessages(currentMember, activeChat);
+  const canModerate = canDeleteOthersMessages(currentMember, activeChat);
+  const isMuted = Boolean(activeChat && activeChat.type !== 'channel' && currentMember && !canPost);
+
+  // Догрузка истории вверх
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  // При догрузке старых сообщений не прокручиваем вниз и сохраняем позицию
+  const preserveScrollRef = useRef<{ height: number; top: number } | null>(null);
+  const lastMessageIdRef = useRef<string | null>(null);
+
+  const loadOlder = useCallback(async () => {
+    if (!activeChatId || loadingOlder || !hasMore || messages.length === 0) return;
+    const container = scrollContainerRef.current;
+    setLoadingOlder(true);
+    try {
+      const res = await messagesApi.getHistory(activeChatId, messages[0].id, PAGE_SIZE);
+      if (container) preserveScrollRef.current = { height: container.scrollHeight, top: container.scrollTop };
+      prependMessages(activeChatId, res.data.items);
+      setHasMore(res.data.has_more);
+    } catch {
+      toast.error('Не удалось загрузить более ранние сообщения');
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [activeChatId, loadingOlder, hasMore, messages, prependMessages]);
+
+  const handleMessagesScroll = () => {
+    const container = scrollContainerRef.current;
+    // Пока начальная прокрутка вниз не выполнена, позиция «вверху» — не жест пользователя
+    if (!container || loading || lastMessageIdRef.current === null) return;
+    if (container.scrollTop < 120) loadOlder();
+  };
 
   // Загрузка истории при смене чата
   useEffect(() => {
@@ -338,27 +380,90 @@ export function ChatWindow() {
     setActiveBadgeMessageId(null);
     setInputText('');
     setShowEmojiPicker(false);
+    setHasMore(false);
+    lastMessageIdRef.current = null;
+    let cancelled = false;
     messagesApi
-      .getHistory(activeChatId)
+      .getHistory(activeChatId, undefined, PAGE_SIZE)
       .then((res) => {
+        if (cancelled) return;
         setMessages(activeChatId, res.data.items);
-        // Помечаем чат как прочитанный
+        setHasMore(res.data.has_more);
+        // Помечаем чат как прочитанный (на сервере — с id последнего сообщения)
         const items = res.data.items;
-        chatsApi.markAsRead(activeChatId).catch(() => {});
-        markChatRead(activeChatId);
         const lastMsg = items[items.length - 1];
-        if (lastMsg) sendRead(activeChatId, lastMsg.id);
+        chatsApi.markAsRead(activeChatId, lastMsg?.id).catch(() => {});
+        markChatRead(activeChatId);
       })
       .catch(() => {
-        toast.error('Не удалось загрузить историю сообщений');
+        if (!cancelled) toast.error('Не удалось загрузить историю сообщений');
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChatId, setMessages, markChatRead]);
+
+  // После переподключения WebSocket догружаем сообщения, пришедшие за время обрыва
+  useEffect(() => {
+    if (!activeChatId) return;
+    const onReconnected = () => {
+      messagesApi
+        .getHistory(activeChatId, undefined, PAGE_SIZE)
+        .then((res) => {
+          const current = useChatStore.getState().messages[activeChatId] || [];
+          const freshIds = new Set(res.data.items.map((m: Message) => m.id));
+          const oldestFresh: string | undefined = res.data.items[0]?.created_at;
+          // Старше первой свежей страницы — оставляем как есть; свежую часть
+          // заменяем ответом сервера (он учитывает правки и удаления)
+          const older = oldestFresh
+            ? current.filter((m) => m.created_at < oldestFresh && !freshIds.has(m.id))
+            : [];
+          setMessages(activeChatId, [...older, ...res.data.items]);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(WS_RECONNECTED_EVENT, onReconnected);
+    return () => window.removeEventListener(WS_RECONNECTED_EVENT, onReconnected);
   }, [activeChatId, setMessages]);
 
-  // Скролл вниз при новых сообщениях
+  // Скролл: вниз — при новом сообщении в конце; при догрузке сверху — сохраняем позицию.
+  // Пока показывается заглушка загрузки, списка ещё нет в DOM — ждём его.
+  useLayoutEffect(() => {
+    if (loading) return;
+    const container = scrollContainerRef.current;
+    const preserved = preserveScrollRef.current;
+    if (container && preserved) {
+      container.scrollTop = container.scrollHeight - preserved.height + preserved.top;
+      preserveScrollRef.current = null;
+      return;
+    }
+    const last = messages[messages.length - 1];
+    if (last && last.id !== lastMessageIdRef.current) {
+      const isFirstRender = lastMessageIdRef.current === null;
+      lastMessageIdRef.current = last.id;
+      if (isFirstRender && container) {
+        container.scrollTop = container.scrollHeight;
+      } else {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }
+    }
+  }, [messages, loading]);
+
+  // Новое сообщение от собеседника в открытом чате — отмечаем прочитанным и на сервере
+  const lastIncomingId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].sender?.id !== currentUser?.id) return messages[i].id;
+    }
+    return null;
+  }, [messages, currentUser?.id]);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+    if (!activeChatId || !lastIncomingId || loading) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    sendRead(activeChatId, lastIncomingId);
+  }, [activeChatId, lastIncomingId, loading, sendRead]);
 
   // Очистка таймера записи при размонтировании
   useEffect(() => {
@@ -377,15 +482,26 @@ export function ChatWindow() {
         await messagesApi.edit(activeChatId, editingMessage.id, inputText.trim());
         setEditingMessage(null);
         setInputText('');
-      } catch {
-        toast.error('Не удалось изменить сообщение');
+      } catch (err: any) {
+        toast.error(err.response?.data?.detail || 'Не удалось изменить сообщение');
       }
     } else {
-      sendMessage(activeChatId, inputText.trim(), replyingMessage?.id);
+      const text = inputText.trim();
+      const replyId = replyingMessage?.id;
+      sendTyping(activeChatId, false);
+      if (!sendMessage(activeChatId, text, replyId)) {
+        // Сокет переподключается — не теряем сообщение, отправляем через REST
+        try {
+          const res = await messagesApi.send(activeChatId, text, replyId);
+          addMessageStore(activeChatId, res.data);
+        } catch (err: any) {
+          toast.error(err.response?.data?.detail || 'Не удалось отправить сообщение');
+          return; // текст остаётся в поле ввода
+        }
+      }
       soundEffects.playSent();
       setInputText('');
       setReplyingMessage(null);
-      sendTyping(activeChatId, false);
     }
   };
 
@@ -397,8 +513,8 @@ export function ChatWindow() {
       deleteMessageStore(activeChatId, msgId);
       setActiveMenuMessageId(null);
       toast.success('Сообщение удалено');
-    } catch {
-      toast.error('Не удалось удалить сообщение');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Не удалось удалить сообщение');
     }
   };
 
@@ -503,7 +619,9 @@ export function ChatWindow() {
   const stopRecording = (cancel = false) => {
     if (mediaRecorderRef.current && isRecording) {
       if (cancel) {
-        mediaRecorderRef.current.onstop = null;
+        // Без onstop микрофон не освобождался — индикатор записи горел дальше
+        const recorder = mediaRecorderRef.current;
+        recorder.onstop = () => recorder.stream.getTracks().forEach((track) => track.stop());
         toast('Запись отменена');
       }
       mediaRecorderRef.current.stop();
@@ -761,7 +879,23 @@ export function ChatWindow() {
       )}
 
       {/* Messages List */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2 tg-chat-bg">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleMessagesScroll}
+        className="flex-1 overflow-y-auto px-4 py-3 space-y-2 tg-chat-bg"
+      >
+        {!loading && (hasMore || loadingOlder) && (
+          <div className="flex justify-center py-1">
+            <button
+              type="button"
+              onClick={loadOlder}
+              disabled={loadingOlder}
+              className="date-badge px-3 py-1 rounded-full text-xs text-gray-300 hover:text-white disabled:opacity-60"
+            >
+              {loadingOlder ? 'Загрузка...' : 'Показать более ранние сообщения'}
+            </button>
+          </div>
+        )}
         {loading ? (
           <div className="flex h-full items-center justify-center">
             <span className="date-badge px-4 py-1.5 rounded-full text-xs text-gray-400">
@@ -953,6 +1087,7 @@ export function ChatWindow() {
                           <span>{t.replyBtn}</span>
                         </button>
 
+                        {canPin && (
                         <button
                           onClick={() => {
                             if (activeChat.pinned_message_id === msg.id) {
@@ -976,6 +1111,7 @@ export function ChatWindow() {
                             </>
                           )}
                         </button>
+                        )}
 
                         {isMe && msg.content && (
                           <button
@@ -987,7 +1123,7 @@ export function ChatWindow() {
                           </button>
                         )}
 
-                        {isMe && (
+                        {(isMe || canModerate) && (
                           <button
                             onClick={() => handleDeleteMessage(msg.id)}
                             className="flex w-full items-center space-x-2.5 rounded-xl px-2.5 py-2 text-xs font-medium text-red-400 hover:bg-red-500/20 transition"
@@ -1324,8 +1460,8 @@ export function ChatWindow() {
       <div className="relative border-t border-gray-800/80 bg-[#17212b] p-3">
         {!canPost ? (
           <div className="flex items-center justify-center space-x-2 py-3 px-4 rounded-2xl bg-[#242f3d]/60 border border-gray-700/40 text-xs text-gray-300 font-medium select-none shadow-sm backdrop-blur-sm">
-            <span className="text-sm">📢</span>
-            <span>{t.channelOnlyAdmins}</span>
+            <span className="text-sm">{isMuted ? '🔇' : '📢'}</span>
+            <span>{isMuted ? 'Администратор ограничил вам отправку сообщений в этом чате' : t.channelOnlyAdmins}</span>
           </div>
         ) : isRecording ? (
           /* Интерфейс записи голосового */
@@ -1394,6 +1530,7 @@ export function ChatWindow() {
               <input
                 type="text"
                 value={inputText}
+                maxLength={MAX_MESSAGE_LENGTH}
                 onChange={(e) => {
                   setInputText(e.target.value);
                   if (activeChatId) sendTyping(activeChatId, true);

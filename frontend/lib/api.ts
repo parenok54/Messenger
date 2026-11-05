@@ -18,46 +18,68 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// При 401 — пробовать refresh token
+// ─── Обновление access-токена ───────────────────────────────────────────────
+// Refresh-токен одноразовый (бэкенд ротирует его при каждом обновлении).
+// Если несколько запросов одновременно получили 401 и каждый сам пошёл
+// обновлять токен, второй приходил со старым refresh, получал 401 —
+// и пользователя выкидывало из аккаунта. Поэтому обновление выполняется
+// одно на всех: остальные ждут тот же промис.
+let refreshPromise: Promise<string> | null = null;
+
+async function doRefresh(): Promise<string> {
+  const refresh = localStorage.getItem('refresh_token');
+  if (!refresh) throw new Error('No refresh token');
+  const { data } = await axios.post(`${API_URL}/auth/refresh`, { refresh_token: refresh });
+
+  // Динамический импорт — чтобы избежать циклической зависимости со store.
+  const { useAuthStore } = await import('@/store/useStore');
+  useAuthStore.getState().setRefreshToken(data.refresh_token ?? null);
+  // setToken обновляет localStorage и store; WebSocket переподключается сам,
+  // потому что подписан на смену токена в store.
+  useAuthStore.getState().setToken(data.access_token);
+  return data.access_token as string;
+}
+
+/** Обновить access-токен (одновременные вызовы разделяют один запрос). */
+export function refreshAccessToken(): Promise<string> {
+  if (!refreshPromise) {
+    refreshPromise = doRefresh().finally(() => {
+      refreshPromise = null;
+    });
+  }
+  return refreshPromise;
+}
+
+/** Сессия окончательно недействительна — разлогинить и отправить на вход. */
+export async function forceLogout() {
+  const { useAuthStore } = await import('@/store/useStore');
+  useAuthStore.getState().logout();
+  if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+    window.location.href = '/login';
+  }
+}
+
+const AUTH_ENDPOINTS_WITHOUT_REFRESH = ['/auth/refresh', '/auth/login-password', '/auth/verify', '/auth/send-code', '/auth/demo-login', '/auth/register-password'];
+
+// При 401 — один раз обновить токен и повторить запрос
 api.interceptors.response.use(
   (res) => res,
   async (error) => {
     const original = error.config;
-    if (error.response?.status === 401 && !original._retry && typeof window !== 'undefined') {
+    const url: string = original?.url || '';
+    const isAuthCall = AUTH_ENDPOINTS_WITHOUT_REFRESH.some((p) => url.startsWith(p));
+
+    if (error.response?.status === 401 && original && !original._retry && !isAuthCall && typeof window !== 'undefined') {
       original._retry = true;
       try {
-        const refresh = localStorage.getItem('refresh_token');
-        if (!refresh) throw new Error('No refresh token');
-        const { data } = await axios.post(`${API_URL}/auth/refresh`, {
-          refresh_token: refresh,
-        });
-        localStorage.setItem('access_token', data.access_token);
-        if (data.refresh_token) {
-          localStorage.setItem('refresh_token', data.refresh_token);
-        }
-
-        // Синхронизируем Zustand store, иначе WebSocket продолжит
-        // использовать старый (уже недействительный) токен.
-        // Динамический импорт — чтобы избежать циклической зависимости.
-        const { useAuthStore } = await import('@/store/useStore');
-        useAuthStore.getState().setToken(data.access_token);
-        if (data.refresh_token) {
-          useAuthStore.getState().setRefreshToken(data.refresh_token);
-        }
-
-        // Сообщаем хуку WebSocket, что токен сменился и сокет
-        // нужно пересоздать, иначе он останется на мёртвом токене.
-        window.dispatchEvent(new Event('auth-token-changed'));
-
-        original.headers.Authorization = `Bearer ${data.access_token}`;
+        const newToken = await refreshAccessToken();
+        original.headers.Authorization = `Bearer ${newToken}`;
         return api(original);
-      } catch {
-        localStorage.removeItem('access_token');
-        localStorage.removeItem('refresh_token');
-        const { useAuthStore } = await import('@/store/useStore');
-        useAuthStore.getState().logout();
-        if (window.location.pathname !== '/login') {
-          window.location.href = '/login';
+      } catch (refreshError: any) {
+        // Разлогиниваем только если сервер отверг refresh. При сетевой
+        // ошибке сессию сохраняем — пользователь может быть просто офлайн.
+        if (refreshError?.response?.status === 401 || refreshError?.message === 'No refresh token') {
+          await forceLogout();
         }
         return Promise.reject(error);
       }
@@ -113,14 +135,20 @@ export const authApi = {
   }) => api.post('/auth/register-password', data),
   demoLogin: (user_type: string) =>
     api.post('/auth/demo-login', { user_type }),
+  /** Отзывает все токены на сервере (и закрывает открытые WebSocket). */
   logout: () => api.post('/auth/logout').catch(() => {}),
+  /** Одноразовый билет для подключения к WebSocket (вместо токена в URL). */
+  wsTicket: () => api.post<{ ticket: string; expires_in: number }>('/auth/ws-ticket'),
 };
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 export const usersApi = {
   getMe: () => api.get('/users/me'),
-  updateMe: (data: { username?: string; display_name?: string; bio?: string; email?: string }) =>
+  updateMe: (data: { username?: string; display_name?: string; bio?: string }) =>
     api.patch('/users/me', data),
+  /** Привязка / смена почты: код на новый адрес, затем подтверждение. */
+  sendEmailCode: (email: string) => api.post('/users/me/email/send-code', { email }),
+  verifyEmailCode: (email: string, code: string) => api.post('/users/me/email/verify', { email, code }),
   uploadAvatar: (file: File) => {
     const form = new FormData();
     form.append('file', file);
@@ -138,10 +166,21 @@ export const chatsApi = {
   create: (data: { type: string; title?: string; description?: string; member_ids: string[] }) =>
     api.post('/chats', data),
   getById: (id: string) => api.get(`/chats/${id}`),
+  update: (chatId: string, data: { title?: string; description?: string | null }) =>
+    api.patch(`/chats/${chatId}`, data),
+  remove: (chatId: string) => api.delete(`/chats/${chatId}`),
+  uploadAvatar: (chatId: string, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return api.post(`/chats/${chatId}/avatar`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
+  deleteAvatar: (chatId: string) => api.delete(`/chats/${chatId}/avatar`),
   addMember: (chatId: string, userId: string) =>
     api.post(`/chats/${chatId}/members/${userId}`),
-  markAsRead: (chatId: string) =>
-    api.post(`/chats/${chatId}/read`),
+  markAsRead: (chatId: string, messageId?: string) =>
+    api.post(`/chats/${chatId}/read`, null, { params: messageId ? { message_id: messageId } : undefined }),
   pinMessage: (chatId: string, messageId: string) =>
     api.post(`/chats/${chatId}/pin/${messageId}`),
   unpinMessage: (chatId: string) =>
@@ -163,9 +202,7 @@ export const chatsApi = {
 // ─── Messages ────────────────────────────────────────────────────────────────
 export const messagesApi = {
   getHistory: (chatId: string, beforeId?: string, limit = 50) =>
-    api.get(
-      `/chats/${chatId}/messages?limit=${limit}${beforeId ? `&before_id=${beforeId}` : ''}`
-    ),
+    api.get(`/chats/${chatId}/messages`, { params: { limit, ...(beforeId ? { before_id: beforeId } : {}) } }),
   send: (chatId: string, content: string, reply_to_id?: string) =>
     api.post(`/chats/${chatId}/messages`, { content, type: 'text', reply_to_id }),
   uploadFile: (chatId: string, file: File, reply_to_id?: string) => {
