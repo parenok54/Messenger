@@ -13,7 +13,7 @@
 [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js&logoColor=white)](https://nextjs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-7-DC382D&logo=redis&logoColor=white)](https://redis.io/)
-[![tests](https://img.shields.io/badge/tests-37%20passed-brightgreen)](#-testing)
+[![Backend tests](https://github.com/parenok54/Messenger/actions/workflows/backend-tests.yml/badge.svg?branch=main)](https://github.com/parenok54/Messenger/actions/workflows/backend-tests.yml)
 
 </div>
 
@@ -40,7 +40,7 @@
       <img src="docs/screenshots/chat-list.png" alt="Chat list" width="100%"/>
     </td>
     <td align="center">
-      <b>Phone-number auth (OTP)</b><br/><br/>
+      <b>Sign-in screen</b><br/><br/>
       <img src="docs/screenshots/login.png" alt="Login flow" width="100%"/>
     </td>
   </tr>
@@ -66,7 +66,7 @@
 - Incoming-call banner, and signalling restricted to users who actually share a private chat.
 
 **Auth**
-- Passwordless **phone-number + OTP** sign-in — the flow Telegram made standard.
+- Passwordless sign-in with an **email OTP**. Users can start with their email or a phone number linked to their email.
 - JWT access tokens with **rotating refresh tokens**, stored in Redis.
 - Automatic token refresh on `401` via an Axios interceptor, with the refreshed token propagated to the WebSocket layer.
 
@@ -119,7 +119,7 @@ sender ──▶ publish_to_user(bob) ──▶ Redis channel "user:{bob}"
 | **Backend** | FastAPI 0.115 · SQLAlchemy 2 (async) · asyncpg · Redis 7 · python-jose · phonenumbers |
 | **Frontend** | Next.js 14 (App Router) · React 18 · TypeScript · Zustand · Axios · Tailwind CSS |
 | **Infrastructure** | Docker Compose · PostgreSQL 16 · Redis 7 · Adminer |
-| **Testing** | pytest · pytest-asyncio (37 tests) |
+| **Testing** | pytest · pytest-asyncio · GitHub Actions |
 
 ---
 
@@ -129,9 +129,8 @@ The fastest way to see everything running is Docker Compose.
 
 ### 1. Configure secrets
 
-```bash
-cp .env.example .env
-```
+Copy `.env.example` to `.env` with `cp .env.example .env` on macOS or Linux, or
+`Copy-Item .env.example .env` in PowerShell.
 
 Then edit `.env` and set **`SECRET_KEY`** and **`POSTGRES_PASSWORD`** to your own values:
 
@@ -154,11 +153,20 @@ docker compose up --build
 | API docs (Swagger) | http://localhost:8000/docs |
 | Adminer (DB UI) | http://localhost:8080 |
 
-### 3. Sign in
+### 3. Send a test message
 
-`DEBUG=True` returns the OTP code directly in the `POST /auth/send-code` response, so no real
-SMS is needed — the login screen even auto-fills it. Open **two browser windows**
-(one incognito) with different phone numbers to watch real-time delivery and calls work.
+1. Open [Messenger](http://localhost:3000) in a regular window and in a private window.
+2. On each sign-in screen, expand **Быстрый демо-вход (для тестов)** (Quick demo sign-in).
+   Choose **Алексей Смирнов** in the regular window and **Анна Ковалёва** in the private window.
+   The demo accounts sign in without an OTP.
+3. In Alexey's window, type `anna_design` in the sidebar search and select Anna. In Anna's window,
+   search for `alex_lead` and select Alexey to open the same conversation.
+4. Send a message from Alexey's window and reply from Anna's window. Each message should appear
+   in the other window without refreshing the page.
+
+To try email OTP registration locally, leave `SMTP_USER` and `SMTP_PASSWORD` unset, request a code
+through the registration form, and read the six-digit code in `docker compose logs --tail=30 backend`.
+Enter that code on the verification screen.
 
 ---
 
@@ -206,7 +214,7 @@ REST (all under `/api/v1`, JWT bearer except where noted) plus one WebSocket.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `POST` | `/auth/send-code` | Send an OTP to a phone number (no auth) |
+| `POST` | `/auth/send-code` | Send an OTP by email (no auth) |
 | `POST` | `/auth/verify` | Exchange OTP for access + refresh tokens (no auth) |
 | `POST` | `/auth/refresh` | Rotate tokens (no auth) |
 | `GET` | `/users/me` | Current user profile |
@@ -272,7 +280,7 @@ backend/app/
 ```
 frontend/
 ├── app/
-│   ├── (auth)/login/    # phone + OTP flow
+│   ├── (auth)/login/    # sign-in and registration
 │   └── (main)/page.tsx  # chat shell, search, modals
 ├── components/chat/     # ChatList, ChatWindow, CallModal, IncomingCallBanner, …
 ├── context/             # WebSocketContext
@@ -290,7 +298,7 @@ frontend/
 
 Built with real-world concerns in mind, even as a portfolio piece:
 
-- **Passwordless auth** — no passwords to leak. OTP codes live in Redis with a 5-minute TTL. In production, real SMS goes through Twilio (in `DEBUG` the code is returned in the API for local dev only).
+- **Email OTP** — codes live in Redis with a 5-minute TTL. Configure SMTP to deliver codes by email.
 - **Upload hardening** — server-side MIME allow-list, an SVG block-list (SVG can carry script → XSS), size caps, and file extensions derived from the *validated MIME type* rather than the client filename. `delete_file` guards against path traversal.
 - **Authorization on every write** — chat membership is checked before posting / reading / typing; edits and deletes confirm the message belongs to the chat in the URL; call signalling requires the two users to actually share a private chat.
 - **Input safety** — `ilike` search escapes `%` / `_` / `\` so user input can't break the `LIKE` pattern; malformed UUIDs in WS frames are rejected without dropping the connection.
@@ -305,13 +313,12 @@ Built with real-world concerns in mind, even as a portfolio piece:
 ## 🧪 Testing
 
 ```bash
-cd backend
-pytest
+python -m pip install -r backend/requirements.txt
+python -m pytest backend/tests
 ```
 
-37 unit tests covering `SECRET_KEY` handling, the upload MIME allow-list / block-list,
-extension mapping, JWT round-trips and UUID parsing. They caught real bugs while being
-written — e.g. the SVG gap in the allow-list.
+The unit tests cover `SECRET_KEY` handling, upload MIME validation, extension mapping,
+JWT round-trips and UUID parsing. GitHub Actions runs them on pushes and pull requests.
 
 ---
 
