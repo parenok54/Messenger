@@ -159,9 +159,10 @@ docker compose up --build
 2. On each sign-in screen, expand **Быстрый демо-вход (для тестов)** (Quick demo sign-in).
    Choose **Алексей Смирнов** in the regular window and **Анна Ковалёва** in the private window.
    The demo accounts sign in without an OTP.
-3. In Alexey's window, type `anna_design` in the sidebar search, select Anna, and send a message.
-4. In Anna's window, open Alexey's chat from the chat list and reply. The reply should appear in
-   Alexey's window without refreshing the page.
+3. In Alexey's window, type `anna_design` in the sidebar search and select Anna. In Anna's window,
+   search for `alex_lead` and select Alexey to open the same conversation.
+4. Send a message from Alexey's window and reply from Anna's window. Each message should appear
+   in the other window without refreshing the page.
 
 To try email OTP registration locally, leave `SMTP_USER` and `SMTP_PASSWORD` unset, request a code
 through the registration form, and read the six-digit code in `docker compose logs --tail=30 backend`.
